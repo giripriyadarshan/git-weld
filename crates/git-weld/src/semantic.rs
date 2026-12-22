@@ -4,13 +4,15 @@
 //! verification.
 
 mod items;
+mod lang;
 mod state;
 
 pub use crate::merge::Version;
 pub use state::{ChunkState, SemanticState, SignatureState, VersionState};
 
-use crate::merge::{Conflicts, LineMerge, Rendered, Span};
-use items::{Item, Reference, Segment, dedent};
+use crate::merge::{ConflictLabels, Conflicts, LineMerge, Rendered, Span};
+use crate::provider::MergeAction;
+use items::{Item, ItemKind, Reference, ReferenceKind, Segment, dedent};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -28,6 +30,10 @@ pub(crate) const MAX_CLEAN_ANALYZE_BYTES: usize = 512 * 1024;
 pub enum Language {
     Rust,
     Python,
+    Go,
+    JavaScript,
+    TypeScript,
+    Tsx,
 }
 
 impl Language {
@@ -35,6 +41,10 @@ impl Language {
         match path.extension()?.to_str()? {
             "rs" => Some(Self::Rust),
             "py" => Some(Self::Python),
+            "go" => Some(Self::Go),
+            "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
+            "ts" | "mts" | "cts" => Some(Self::TypeScript),
+            "tsx" => Some(Self::Tsx),
             _ => None,
         }
     }
@@ -43,6 +53,10 @@ impl Language {
         match self {
             Self::Rust => tree_sitter_rust::LANGUAGE.into(),
             Self::Python => tree_sitter_python::LANGUAGE.into(),
+            Self::Go => tree_sitter_go::LANGUAGE.into(),
+            Self::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+            Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            Self::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
         }
     }
 }
@@ -52,6 +66,10 @@ impl fmt::Display for Language {
         formatter.write_str(match self {
             Self::Rust => "Rust",
             Self::Python => "Python",
+            Self::Go => "Go",
+            Self::JavaScript => "JavaScript",
+            Self::TypeScript => "TypeScript",
+            Self::Tsx => "TSX",
         })
     }
 }
@@ -77,9 +95,9 @@ pub enum AnalysisError {
 impl fmt::Display for AnalysisError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnsupportedFileType => {
-                formatter.write_str("unsupported file type (supported: .rs, .py)")
-            }
+            Self::UnsupportedFileType => formatter.write_str(
+                "unsupported file type (supported: .rs, .py, .go, .js, .jsx, .mjs, .cjs, .ts, .tsx, .mts, .cts)",
+            ),
             Self::InvalidUtf8 { version } => write!(formatter, "{version} is not valid UTF-8"),
             Self::Syntax {
                 version,
@@ -246,6 +264,14 @@ pub struct SemanticMerge<'a> {
     combined_items: Vec<DivergedItem>,
 }
 
+/// Details of chunks rolled back when stitched syntax verification failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyntaxRollback {
+    pub error: SyntaxError,
+    pub rolled_back: Vec<usize>,
+    pub all_rolled_back: bool,
+}
+
 impl<'a> SemanticMerge<'a> {
     /// Analyzes the three versions in `merge` for the file at `path`, widens
     /// line conflicts into syntactic chunks (falling back to one undecidable
@@ -336,12 +362,26 @@ impl<'a> SemanticMerge<'a> {
 
     /// Verifies stitched syntax when any chunk in `takes` is resolved, resets
     /// `takes` to `None` in place if the stitched file fails to parse or
-    /// panics, and renders the merged file.
+    /// panics, and renders the merged file with the default conflict labels.
     pub fn resolve(
         &self,
         takes: &mut [Option<Version>],
         marker_size: u16,
     ) -> (Rendered, Result<(), SyntaxError>) {
+        let (rendered, syntax) =
+            self.resolve_with_labels(takes, marker_size, ConflictLabels::DEFAULT);
+        (rendered, syntax.map_err(|rollback| rollback.error))
+    }
+
+    /// Verifies stitched syntax when any chunk in `takes` is resolved, selectively
+    /// rolling back individually invalid or mutually incompatible chunks (or all
+    /// chunks if a safe subset cannot be isolated), and renders with `labels`.
+    pub fn resolve_with_labels(
+        &self,
+        takes: &mut [Option<Version>],
+        marker_size: u16,
+        labels: ConflictLabels<'_>,
+    ) -> (Rendered, Result<(), SyntaxRollback>) {
         assert_eq!(
             takes.len(),
             self.chunks.len(),
@@ -350,23 +390,191 @@ impl<'a> SemanticMerge<'a> {
         let syntax = if let Some(language) = self.language()
             && takes.iter().any(Option::is_some)
         {
-            let probe = self
-                .merge
-                .render(&spans(&self.chunks, takes), Conflicts::Fill(Version::Ours));
-            let check =
-                panic::catch_unwind(AssertUnwindSafe(|| check_syntax(language, &probe.text)))
-                    .unwrap_or(Err(SyntaxError::UnexpectedFailure));
-            if check.is_err() {
-                takes.fill(None);
-            }
-            check
+            self.verify_and_rollback(language, takes)
         } else {
             Ok(())
         };
-        let rendered = self
-            .merge
-            .render(&spans(&self.chunks, takes), Conflicts::Markers(marker_size));
+        let rendered = self.merge.render_with_labels(
+            &spans(&self.chunks, takes),
+            Conflicts::Markers(marker_size),
+            labels,
+        );
         (rendered, syntax)
+    }
+
+    fn verify_and_rollback(
+        &self,
+        language: Language,
+        takes: &mut [Option<Version>],
+    ) -> Result<(), SyntaxRollback> {
+        let probe = |fill: Version, candidate: &[Option<Version>]| -> Result<(), SyntaxError> {
+            let rendered = self
+                .merge
+                .render(&spans(&self.chunks, candidate), Conflicts::Fill(fill));
+            panic::catch_unwind(AssertUnwindSafe(|| check_syntax(language, &rendered.text)))
+                .unwrap_or(Err(SyntaxError::UnexpectedFailure))
+        };
+
+        let Err(first_error) = probe(Version::Ours, takes) else {
+            return Ok(());
+        };
+
+        let all_none = vec![None; takes.len()];
+        let ours_base_ok = probe(Version::Ours, &all_none).is_ok();
+        let theirs_base_ok = probe(Version::Theirs, &all_none).is_ok();
+        let fill = if !ours_base_ok && theirs_base_ok {
+            if probe(Version::Theirs, takes).is_ok() {
+                return Ok(());
+            }
+            Version::Theirs
+        } else {
+            Version::Ours
+        };
+        let other_fill = match fill {
+            Version::Ours => Version::Theirs,
+            Version::Theirs => Version::Ours,
+            Version::Base => Version::Ours,
+        };
+
+        let original: Vec<usize> = takes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, take)| take.is_some().then_some(index))
+            .collect();
+        let mut working = takes.to_vec();
+
+        // Step A: drop any chunk that fails syntax on its own under both fills
+        // (checking both avoids blaming one side of a symmetric mutual conflict
+        // because the fill happened to come from the other side).
+        for &index in &original {
+            let mut single = vec![None; takes.len()];
+            single[index] = working[index];
+            if probe(fill, &single).is_err() && probe(other_fill, &single).is_err() {
+                working[index] = None;
+            }
+        }
+
+        // Step B: if remaining resolved chunks still fail together, clear every
+        // chunk whose individual removal restores valid syntax under either fill
+        // (symmetric rollback).
+        if working.iter().any(Option::is_some) && probe(fill, &working).is_err() {
+            let remaining: Vec<usize> = working
+                .iter()
+                .enumerate()
+                .filter_map(|(index, take)| take.is_some().then_some(index))
+                .collect();
+            let mut culprits = Vec::new();
+            for index in remaining {
+                let mut without = working.clone();
+                without[index] = None;
+                if probe(fill, &without).is_ok() || probe(other_fill, &without).is_ok() {
+                    culprits.push(index);
+                }
+            }
+            if !culprits.is_empty() {
+                for index in culprits {
+                    working[index] = None;
+                }
+            }
+        }
+
+        // Step C: if syntax still fails (e.g. a 3-way mutual conflict), roll back all.
+        if working.iter().any(Option::is_some) && probe(fill, &working).is_err() {
+            working.fill(None);
+        }
+
+        let rolled_back: Vec<usize> = original
+            .iter()
+            .copied()
+            .filter(|&index| working[index].is_none())
+            .collect();
+        let all_rolled_back = rolled_back.len() == original.len();
+        takes.copy_from_slice(&working);
+        Err(SyntaxRollback {
+            error: first_error,
+            rolled_back,
+            all_rolled_back,
+        })
+    }
+
+    /// Derives ground-truth actions for the decidable chunks by comparing the
+    /// committed merge result `merged_bytes` against `ours` and `theirs`.
+    pub(crate) fn derive_chunk_ground_truth(
+        &self,
+        asked: &[usize],
+        merged_bytes: &[u8],
+    ) -> Vec<Option<MergeAction>> {
+        let Some(analysis) = &self.analysis else {
+            return vec![None; asked.len()];
+        };
+        let Ok(merged_str) = std::str::from_utf8(merged_bytes) else {
+            return vec![None; asked.len()];
+        };
+        let mut parser = Parser::new();
+        if parser.set_language(&analysis.language.grammar()).is_err() {
+            return vec![None; asked.len()];
+        }
+        let Ok((_, merged_tree)) = parse(&mut parser, analysis.language, merged_bytes) else {
+            return vec![None; asked.len()];
+        };
+        let merged_items = items::extract(analysis.language, merged_str, &merged_tree);
+        let merged_by_path: HashMap<&str, &str> = merged_items
+            .iter()
+            .skip(1)
+            .map(|item| (item.path.as_str(), item.fingerprint.as_str()))
+            .collect();
+        let ours_by_path: HashMap<&str, &str> = analysis
+            .outline(Version::Ours)
+            .items()
+            .iter()
+            .skip(1)
+            .map(|item| (item.path.as_str(), item.fingerprint.as_str()))
+            .collect();
+        let theirs_by_path: HashMap<&str, &str> = analysis
+            .outline(Version::Theirs)
+            .items()
+            .iter()
+            .skip(1)
+            .map(|item| (item.path.as_str(), item.fingerprint.as_str()))
+            .collect();
+
+        asked
+            .iter()
+            .map(|&chunk_index| {
+                let chunk = &self.chunks[chunk_index];
+                if chunk.items.is_empty() {
+                    return None;
+                }
+                let matches = |side: &HashMap<&str, &str>| {
+                    chunk
+                        .items
+                        .iter()
+                        .all(|path| merged_by_path.get(path.as_str()) == side.get(path.as_str()))
+                };
+                let matches_ours = matches(&ours_by_path);
+                let matches_theirs = matches(&theirs_by_path);
+                match (matches_ours, matches_theirs) {
+                    (true, false) => Some(MergeAction::TakeOurs),
+                    (false, true) => Some(MergeAction::TakeTheirs),
+                    (false, false) => Some(MergeAction::Manual),
+                    (true, true) => {
+                        // Fall back to exact trimmed text comparison if fingerprints tie.
+                        let ours_text = String::from_utf8_lossy(
+                            self.merge.span_slice(Version::Ours, chunk.regions.clone()),
+                        );
+                        let theirs_text = String::from_utf8_lossy(
+                            self.merge
+                                .span_slice(Version::Theirs, chunk.regions.clone()),
+                        );
+                        if ours_text.trim() != theirs_text.trim() {
+                            Some(MergeAction::Manual)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            })
+            .collect()
     }
 
     pub fn language(&self) -> Option<Language> {
@@ -413,7 +621,9 @@ struct OutlineItem {
     /// Human-readable path, such as `impl Counter > fn get`.
     path: String,
     name: Option<String>,
+    kind: ItemKind,
     signature: Option<String>,
+    fingerprint: String,
     node_kind: String,
     /// Includes the item's leading comments, attributes, and decorators.
     bytes: Range<usize>,
@@ -440,7 +650,9 @@ impl Outline {
                 key: item.key.clone(),
                 path: item.path.clone(),
                 name: item.name.clone(),
+                kind: item.kind,
                 signature: item.signature.clone(),
+                fingerprint: item.fingerprint.clone(),
                 node_kind: item.location.node_kind.clone(),
                 bytes: item.location.bytes.clone(),
                 parent: None,
@@ -471,14 +683,11 @@ impl Outline {
         &self.items
     }
 
-    /// Names referenced inside `bytes`, in source order.
-    fn referenced_names(&self, bytes: Range<usize>) -> impl Iterator<Item = &str> {
-        self.references
-            .iter()
-            .filter(move |reference| {
-                bytes.start <= reference.bytes.start && reference.bytes.end <= bytes.end
-            })
-            .map(|reference| reference.name.as_str())
+    /// References inside `bytes`, in source order.
+    fn referenced_in(&self, bytes: Range<usize>) -> impl Iterator<Item = &Reference> {
+        self.references.iter().filter(move |reference| {
+            bytes.start <= reference.bytes.start && reference.bytes.end <= bytes.end
+        })
     }
 
     // The members of `container` that share bytes with `bytes`. Members are
@@ -855,10 +1064,8 @@ fn parse<'source>(
     let root = tree.root_node();
     let error = if root.has_error() {
         Some(first_error(root).unwrap_or_else(|| root.start_position()))
-    } else if language == Language::Python {
-        first_empty_block(root)
     } else {
-        None
+        lang::extra_syntax_check(language, root)
     };
     match error {
         Some(point) => Err(SyntaxError::At {
@@ -866,31 +1073,6 @@ fn parse<'source>(
             column: point.column + 1,
         }),
         None => Ok((text, tree)),
-    }
-}
-
-// tree-sitter-python accepts a block without statements, such as a class
-// whose only method was removed, but Python rejects it ("expected an indented
-// block").
-fn first_empty_block(root: Node) -> Option<Point> {
-    let mut cursor = root.walk();
-    loop {
-        let node = cursor.node();
-        if node.kind() == "block"
-            && !node
-                .named_children(&mut node.walk())
-                .any(|child| !child.is_extra())
-        {
-            return Some(node.start_position());
-        }
-        if cursor.goto_first_child() {
-            continue;
-        }
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() {
-                return None;
-            }
-        }
     }
 }
 
@@ -1206,6 +1388,15 @@ class Greeter:
             ("src/lib.rs", Some(Language::Rust)),
             ("-leading-hyphen.rs", Some(Language::Rust)),
             ("package/module with spaces.py", Some(Language::Python)),
+            ("cmd/main.go", Some(Language::Go)),
+            ("web/app.js", Some(Language::JavaScript)),
+            ("web/app.jsx", Some(Language::JavaScript)),
+            ("web/mod.mjs", Some(Language::JavaScript)),
+            ("web/mod.cjs", Some(Language::JavaScript)),
+            ("web/app.ts", Some(Language::TypeScript)),
+            ("web/mod.mts", Some(Language::TypeScript)),
+            ("web/mod.cts", Some(Language::TypeScript)),
+            ("web/view.tsx", Some(Language::Tsx)),
             ("README.md", None),
             ("Makefile", None),
             ("lib.rs.orig", None),
@@ -1232,7 +1423,7 @@ class Greeter:
         );
         assert_eq!(
             semantic.analysis_error().unwrap().to_string(),
-            "unsupported file type (supported: .rs, .py)"
+            "unsupported file type (supported: .rs, .py, .go, .js, .jsx, .mjs, .cjs, .ts, .tsx, .mts, .cts)"
         );
         assert_eq!(semantic.chunks().len(), 1);
         assert!(!semantic.chunks()[0].decidable);
@@ -1977,6 +2168,93 @@ class Box:
         assert!(matches!(syntax, Err(SyntaxError::At { .. })), "{syntax:?}");
         assert_eq!(takes, [None, None]);
         assert_eq!(rendered.markers, 2);
+    }
+
+    #[test]
+    fn selective_rollback_keeps_independent_resolved_chunk_when_class_deletions_clash() {
+        let base = "\
+class A:
+    def f(self):
+        return 1
+
+    def g(self):
+        return 2
+
+
+x = 0
+
+
+def other():
+    return 10
+";
+        let ours = "\
+class A:
+    def f(self):
+        return 10
+
+
+
+x = 0
+
+
+def other():
+    return 20
+";
+        let theirs = "\
+class A:
+
+    def g(self):
+        return 20
+
+
+x = 0
+
+
+def other():
+    return 30
+";
+        let versions = Versions {
+            base: base.as_bytes().to_vec(),
+            ours: ours.as_bytes().to_vec(),
+            theirs: theirs.as_bytes().to_vec(),
+        };
+        let merge = LineMerge::new(&versions).unwrap();
+        let semantic = SemanticMerge::analyze(Path::new("app.py"), &merge);
+        assert_eq!(semantic.chunks().len(), 3);
+
+        let mut takes = vec![
+            Some(Version::Theirs),
+            Some(Version::Ours),
+            Some(Version::Ours),
+        ];
+        let (rendered, syntax) =
+            semantic.resolve_with_labels(&mut takes, 7, ConflictLabels::DEFAULT);
+        let rollback = syntax.unwrap_err();
+        assert!(!rollback.all_rolled_back);
+        assert_eq!(rollback.rolled_back, [0, 1]);
+        assert_eq!(takes, [None, None, Some(Version::Ours)]);
+        assert_eq!(rendered.markers, 2);
+    }
+
+    #[test]
+    fn selective_rollback_drops_only_single_broken_chunk() {
+        let base = "fn alpha() -> u32 {\n    1\n}\n\nfn beta() -> u32 {\n    2\n}\n";
+        let ours = "fn alpha() -> u32 {\n    10\n}\n\nfn beta() -> u32 {\n    20\n}\n";
+        let theirs = "fn alpha() -> u32 {\n    100\n}\n\nfn beta() -> u32 {\n    200\n}\n";
+        let versions = Versions {
+            base: base.as_bytes().to_vec(),
+            ours: ours.as_bytes().to_vec(),
+            theirs: theirs.as_bytes().to_vec(),
+        };
+        let merge = LineMerge::new(&versions).unwrap();
+        let semantic = SemanticMerge::analyze(Path::new("lib.rs"), &merge);
+        assert_eq!(semantic.chunks().len(), 2);
+
+        let mut takes = vec![Some(Version::Ours), Some(Version::Theirs)];
+        let (rendered, syntax) =
+            semantic.resolve_with_labels(&mut takes, 7, ConflictLabels::DEFAULT);
+        assert!(syntax.is_ok());
+        assert_eq!(rendered.markers, 0);
     }
 
     struct Random(u64);

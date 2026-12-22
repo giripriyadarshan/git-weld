@@ -12,9 +12,28 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-/// The labels of the diff3 conflict markers: `<<<<<<< HEAD`,
+/// The default labels of the diff3 conflict markers: `<<<<<<< HEAD`,
 /// `||||||| base`, and `>>>>>>> theirs`.
-const LABELS: [&str; 3] = ["base", "HEAD", "theirs"];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConflictLabels<'a> {
+    pub base: &'a str,
+    pub ours: &'a str,
+    pub theirs: &'a str,
+}
+
+impl ConflictLabels<'static> {
+    pub const DEFAULT: Self = Self {
+        base: "base",
+        ours: "HEAD",
+        theirs: "theirs",
+    };
+}
+
+impl Default for ConflictLabels<'static> {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 
 /// One of the three versions of a merge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -313,10 +332,21 @@ impl<'a> LineMerge<'a> {
         self.bytes(version, first..last + 1)
     }
 
-    /// Writes the merged file. Each span that takes a side is written as that
-    /// side's lines; every other conflict is written as `conflicts` says.
-    /// `spans` must be sorted and must not overlap.
+    /// Writes the merged file with the default diff3 labels (`HEAD`, `base`,
+    /// `theirs`). Each span that takes a side is written as that side's lines;
+    /// every other conflict is written as `conflicts` says. `spans` must be
+    /// sorted and must not overlap.
     pub fn render(&self, spans: &[Span], conflicts: Conflicts) -> Rendered {
+        self.render_with_labels(spans, conflicts, ConflictLabels::DEFAULT)
+    }
+
+    /// Writes the merged file using custom diff3 conflict marker labels.
+    pub fn render_with_labels(
+        &self,
+        spans: &[Span],
+        conflicts: Conflicts,
+        labels: ConflictLabels<'_>,
+    ) -> Rendered {
         let mut writer = Writer::default();
         let mut lines = Vec::with_capacity(spans.len());
         let mut markers = 0;
@@ -325,7 +355,7 @@ impl<'a> LineMerge<'a> {
 
         while index < self.regions.len() {
             let Some(span) = spans.next_if(|span| span.regions.start == index) else {
-                markers += self.write_region(&mut writer, &self.regions[index], conflicts);
+                markers += self.write_region(&mut writer, &self.regions[index], conflicts, labels);
                 index += 1;
                 continue;
             };
@@ -334,7 +364,7 @@ impl<'a> LineMerge<'a> {
                 Some(version) => writer.write(self.span_slice(version, span.regions.clone())),
                 None => {
                     for region in &self.regions[span.regions.clone()] {
-                        markers += self.write_region(&mut writer, region, conflicts);
+                        markers += self.write_region(&mut writer, region, conflicts, labels);
                     }
                 }
             }
@@ -350,7 +380,13 @@ impl<'a> LineMerge<'a> {
     }
 
     // Returns 1 when it wrote conflict markers.
-    fn write_region(&self, writer: &mut Writer, region: &Region, conflicts: Conflicts) -> usize {
+    fn write_region(
+        &self,
+        writer: &mut Writer,
+        region: &Region,
+        conflicts: Conflicts,
+        labels: ConflictLabels<'_>,
+    ) -> usize {
         match (region.resolution, conflicts) {
             (Resolution::Theirs, _) => {
                 writer.write(self.slice(Version::Theirs, region.theirs.clone()));
@@ -359,7 +395,7 @@ impl<'a> LineMerge<'a> {
                 writer.write(self.slice(version, region.lines(version)));
             }
             (Resolution::Conflict, Conflicts::Markers(size)) => {
-                self.write_markers(writer, region, size);
+                self.write_markers(writer, region, size, labels);
                 return 1;
             }
             _ => writer.write(self.slice(Version::Ours, region.ours.clone())),
@@ -367,7 +403,13 @@ impl<'a> LineMerge<'a> {
         0
     }
 
-    fn write_markers(&self, writer: &mut Writer, region: &Region, size: u16) {
+    fn write_markers(
+        &self,
+        writer: &mut Writer,
+        region: &Region,
+        size: u16,
+        labels: ConflictLabels<'_>,
+    ) {
         let eol: &[u8] = if self.needs_cr(region) {
             b"\r\n"
         } else {
@@ -380,6 +422,7 @@ impl<'a> LineMerge<'a> {
                 self.slice(Version::Theirs, region.theirs.clone()),
             ],
             size,
+            labels,
             eol,
         );
     }
@@ -490,16 +533,21 @@ impl Writer {
         self.write(eol);
     }
 
-    fn conflict(&mut self, [base, ours, theirs]: [&[u8]; 3], size: u16, eol: &[u8]) {
-        let [base_label, ours_label, theirs_label] = LABELS;
+    fn conflict(
+        &mut self,
+        [base, ours, theirs]: [&[u8]; 3],
+        size: u16,
+        labels: ConflictLabels<'_>,
+        eol: &[u8],
+    ) {
         self.end_line(eol);
-        self.marker(b'<', size, ours_label, eol);
+        self.marker(b'<', size, labels.ours, eol);
         self.lines(ours, eol);
-        self.marker(b'|', size, base_label, eol);
+        self.marker(b'|', size, labels.base, eol);
         self.lines(base, eol);
         self.marker(b'=', size, "", eol);
         self.lines(theirs, eol);
-        self.marker(b'>', size, theirs_label, eol);
+        self.marker(b'>', size, labels.theirs, eol);
     }
 
     fn position(&self) -> (usize, usize) {
@@ -549,10 +597,22 @@ pub(crate) fn write_output(output: &Path, contents: &[u8]) -> Result<()> {
 
 /// Writes one conflict over the whole file, all three versions in diff3
 /// order. This is the fallback when the line merge cannot be trusted.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn write_manual_conflict(
     output: &Path,
     versions: &Versions,
     marker_size: u16,
+) -> Result<()> {
+    write_manual_conflict_with_labels(output, versions, marker_size, ConflictLabels::DEFAULT)
+}
+
+/// Writes one conflict over the whole file with custom diff3 labels.
+pub(crate) fn write_manual_conflict_with_labels(
+    output: &Path,
+    versions: &Versions,
+    marker_size: u16,
+    labels: ConflictLabels<'_>,
 ) -> Result<()> {
     ensure!(
         marker_size > 0,
@@ -563,6 +623,7 @@ pub(crate) fn write_manual_conflict(
         &versions.ours,
         &versions.theirs,
         marker_size,
+        labels,
     );
     write_output(output, &conflict)
 }
@@ -571,9 +632,15 @@ fn read_version(path: &Path, version: &str) -> Result<Vec<u8>> {
     fs::read(path).with_context(|| format!("failed to read {version} file {}", path.display()))
 }
 
-fn render_conflict(base: &[u8], ours: &[u8], theirs: &[u8], marker_size: u16) -> Vec<u8> {
+fn render_conflict(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    marker_size: u16,
+    labels: ConflictLabels<'_>,
+) -> Vec<u8> {
     let mut writer = Writer::default();
-    writer.conflict([base, ours, theirs], marker_size, b"\n");
+    writer.conflict([base, ours, theirs], marker_size, labels, b"\n");
     writer.text
 }
 
@@ -999,7 +1066,13 @@ mod tests {
     #[test]
     fn renders_all_three_versions_in_diff3_order() {
         assert_eq!(
-            render_conflict(b"base\n", b"ours\n", b"theirs\n", 7),
+            render_conflict(
+                b"base\n",
+                b"ours\n",
+                b"theirs\n",
+                7,
+                ConflictLabels::DEFAULT
+            ),
             b"<<<<<<< HEAD\nours\n||||||| base\nbase\n=======\ntheirs\n>>>>>>> theirs\n"
         );
     }
@@ -1007,7 +1080,7 @@ mod tests {
     #[test]
     fn puts_markers_on_new_lines_for_unterminated_inputs() {
         assert_eq!(
-            render_conflict(b"base", b"ours", b"theirs", 7),
+            render_conflict(b"base", b"ours", b"theirs", 7, ConflictLabels::DEFAULT),
             b"<<<<<<< HEAD\nours\n||||||| base\nbase\n=======\ntheirs\n>>>>>>> theirs\n"
         );
     }
@@ -1015,7 +1088,7 @@ mod tests {
     #[test]
     fn handles_empty_inputs() {
         assert_eq!(
-            render_conflict(b"", b"", b"", 7),
+            render_conflict(b"", b"", b"", 7, ConflictLabels::DEFAULT),
             b"<<<<<<< HEAD\n||||||| base\n=======\n>>>>>>> theirs\n"
         );
     }
@@ -1023,7 +1096,13 @@ mod tests {
     #[test]
     fn preserves_non_utf8_bytes_and_existing_line_endings() {
         assert_eq!(
-            render_conflict(b"base\r\n", b"\xff\r\n", b"theirs\r\n", 7),
+            render_conflict(
+                b"base\r\n",
+                b"\xff\r\n",
+                b"theirs\r\n",
+                7,
+                ConflictLabels::DEFAULT
+            ),
             b"<<<<<<< HEAD\n\xff\r\n||||||| base\nbase\r\n=======\ntheirs\r\n>>>>>>> theirs\n"
         );
     }
@@ -1031,8 +1110,27 @@ mod tests {
     #[test]
     fn honors_custom_marker_size() {
         assert_eq!(
-            render_conflict(b"base\n", b"ours\n", b"theirs\n", 3),
+            render_conflict(
+                b"base\n",
+                b"ours\n",
+                b"theirs\n",
+                3,
+                ConflictLabels::DEFAULT
+            ),
             b"<<< HEAD\nours\n||| base\nbase\n===\ntheirs\n>>> theirs\n"
+        );
+    }
+
+    #[test]
+    fn honors_custom_conflict_labels() {
+        let labels = ConflictLabels {
+            base: "ancestor",
+            ours: "main",
+            theirs: "feature",
+        };
+        assert_eq!(
+            render_conflict(b"base\n", b"ours\n", b"theirs\n", 7, labels),
+            b"<<<<<<< main\nours\n||||||| ancestor\nbase\n=======\ntheirs\n>>>>>>> feature\n"
         );
     }
 
@@ -1053,7 +1151,13 @@ mod tests {
         assert_eq!(fs::read(&theirs).unwrap(), b"theirs\n");
         assert_eq!(
             fs::read(&ours).unwrap(),
-            render_conflict(b"base\n", b"ours\n", b"theirs\n", 7)
+            render_conflict(
+                b"base\n",
+                b"ours\n",
+                b"theirs\n",
+                7,
+                ConflictLabels::DEFAULT
+            )
         );
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 3);
     }

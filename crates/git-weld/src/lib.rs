@@ -7,6 +7,8 @@
 //! and appending the `.git-weld.log` decision log.
 
 pub mod cache;
+pub mod commands;
+pub mod eval;
 mod log;
 pub mod merge;
 pub mod provider;
@@ -15,17 +17,27 @@ pub mod state {
     pub use crate::semantic::{ChunkState, SemanticState, SignatureState, VersionState};
 }
 
+use anyhow::ensure;
 use cache::Cache;
-use log::{Lines, Record};
+use log::{CombinedRecord, Lines, Record};
 use merge::{
-    Conflicts, LineMerge, Rendered, Version, Versions, write_manual_conflict, write_output,
+    ConflictLabels, Conflicts, LineMerge, Rendered, Version, Versions,
+    write_manual_conflict_with_labels, write_output,
 };
 use provider::{AUTO_RESOLVE_THRESHOLD, Decision, MergeAction, SystemOneProvider};
 use semantic::{Chunk, DivergedItem, Divergence, MAX_CLEAN_ANALYZE_BYTES, SemanticMerge};
-use std::{io::Write, ops::RangeInclusive, path::Path, time::Duration};
+use std::{
+    io::Write,
+    ops::RangeInclusive,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// Default maximum size (10 MiB) of `.git-weld.log` before rotation to `.1`.
+pub const DEFAULT_LOG_MAX_BYTES: u64 = log::DEFAULT_MAX_BYTES;
 
 /// Inputs and configuration for a single [`run_driver`] invocation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DriverOptions<'a> {
     pub base: &'a Path,
     pub ours: &'a Path,
@@ -35,6 +47,32 @@ pub struct DriverOptions<'a> {
     pub timeout: Duration,
     pub no_cache: bool,
     pub marker_size: u16,
+    pub threshold: f64,
+    pub dry_run: bool,
+    pub labels: ConflictLabels<'a>,
+    pub log_path: Option<&'a Path>,
+    pub log_max_bytes: Option<u64>,
+}
+
+impl<'a> DriverOptions<'a> {
+    /// Creates options with default driver settings for the four Git paths.
+    pub fn new(base: &'a Path, ours: &'a Path, theirs: &'a Path, path: &'a Path) -> Self {
+        Self {
+            base,
+            ours,
+            theirs,
+            path,
+            provider: provider::MANUAL,
+            timeout: Duration::from_secs(10),
+            no_cache: false,
+            marker_size: 7,
+            threshold: AUTO_RESOLVE_THRESHOLD,
+            dry_run: false,
+            labels: ConflictLabels::DEFAULT,
+            log_path: None,
+            log_max_bytes: Some(DEFAULT_LOG_MAX_BYTES),
+        }
+    }
 }
 
 /// Whether [`run_driver`] resolved every conflict in `%A` (`0`) or left
@@ -46,15 +84,21 @@ pub enum MergeOutcome {
 }
 
 /// Executes the three-way merge driver pipeline, reading provider settings
-/// from `env`, resolving `.git-weld.log` and `<git-common-dir>/git-weld/cache`
-/// relative to `work_dir`, and writing `git-weld: ...` notes to `diagnostics`.
+/// from `env`, resolving `.git-weld.log` (or `options.log_path`) and
+/// `<git-common-dir>/git-weld/cache` relative to `work_dir`, and writing
+/// `git-weld: ...` notes to `diagnostics`.
 pub fn run_driver(
     options: &DriverOptions<'_>,
     env: provider::Env<'_>,
     work_dir: &Path,
     diagnostics: &mut dyn Write,
 ) -> anyhow::Result<MergeOutcome> {
+    ensure!(
+        options.threshold > 0.0 && options.threshold <= 1.0,
+        "the threshold must be more than 0 and at most 1"
+    );
     let versions = Versions::read(options.base, options.ours, options.theirs)?;
+    let log_file = resolve_log_path(work_dir, options.log_path);
     let merge = match LineMerge::new(&versions) {
         Ok(merge) => merge,
         Err(error) => {
@@ -63,17 +107,30 @@ pub fn run_driver(
                 "git-weld: {error}; {} is left as a single conflict",
                 options.path.display()
             );
-            write_manual_conflict(options.ours, &versions, options.marker_size)?;
+            write_manual_conflict_with_labels(
+                options.ours,
+                &versions,
+                options.marker_size,
+                options.labels,
+            )?;
             return Ok(MergeOutcome::ManualResolution);
         }
     };
 
     if merge.is_clean() {
-        let rendered = merge.render(&[], Conflicts::Markers(options.marker_size));
+        let rendered =
+            merge.render_with_labels(&[], Conflicts::Markers(options.marker_size), options.labels);
         write_output(options.ours, &rendered.text)?;
         if should_analyze_clean(&versions) {
             let semantic = SemanticMerge::analyze(options.path, &merge);
             note_combined_items(diagnostics, semantic.combined_items());
+            write_combined_log(
+                diagnostics,
+                &log_file,
+                options.path,
+                semantic.combined_items(),
+                options.log_max_bytes,
+            );
         }
         return Ok(MergeOutcome::Resolved);
     }
@@ -82,25 +139,47 @@ pub fn run_driver(
     report_chunks(diagnostics, options, &merge, &semantic);
 
     let decisions = decide(diagnostics, options, env, work_dir, &semantic);
-    let mut takes: Vec<Option<Version>> = (0..semantic.chunks().len())
-        .map(|index| {
-            decisions
-                .as_ref()
-                .and_then(|decisions| decisions.decided(index))
-                .filter(|decision| decision.is_auto_resolvable())
-                .map(|decision| match decision.decision {
-                    MergeAction::TakeOurs => Version::Ours,
-                    _ => Version::Theirs,
-                })
-        })
-        .collect();
-    let (rendered, syntax) = semantic.resolve(&mut takes, options.marker_size);
-    if let Err(error) = syntax {
-        let _ = writeln!(
-            diagnostics,
-            "git-weld: the stitched result does not parse ({error}), \
-             so every chunk keeps its conflict markers"
-        );
+    let mut takes: Vec<Option<Version>> = if options.dry_run {
+        if decisions.is_some() {
+            let _ = writeln!(
+                diagnostics,
+                "git-weld: dry-run mode enabled; keeping conflict markers for manual resolution"
+            );
+        }
+        vec![None; semantic.chunks().len()]
+    } else {
+        (0..semantic.chunks().len())
+            .map(|index| {
+                decisions
+                    .as_ref()
+                    .and_then(|decisions| decisions.decided(index))
+                    .filter(|decision| decision.is_auto_resolvable_with(options.threshold))
+                    .map(|decision| match decision.decision {
+                        MergeAction::TakeOurs => Version::Ours,
+                        _ => Version::Theirs,
+                    })
+            })
+            .collect()
+    };
+    let (rendered, syntax) =
+        semantic.resolve_with_labels(&mut takes, options.marker_size, options.labels);
+    if let Err(rollback) = syntax {
+        if rollback.all_rolled_back {
+            let _ = writeln!(
+                diagnostics,
+                "git-weld: the stitched result does not parse ({}), \
+                 so every chunk keeps its conflict markers",
+                rollback.error
+            );
+        } else {
+            let kept = chunk_list(&rollback.rolled_back);
+            let _ = writeln!(
+                diagnostics,
+                "git-weld: the stitched result does not parse ({}), \
+                 so {kept} kept conflict markers",
+                rollback.error
+            );
+        }
     }
 
     write_output(options.ours, &rendered.text)?;
@@ -114,20 +193,48 @@ pub fn run_driver(
     if let Some(decisions) = &decisions {
         write_log(
             diagnostics,
-            work_dir,
+            &log_file,
             options.path,
             semantic.chunks(),
             decisions,
             &takes,
             &rendered,
+            options.log_max_bytes,
         );
     }
     note_combined_items(diagnostics, semantic.combined_items());
+    write_combined_log(
+        diagnostics,
+        &log_file,
+        options.path,
+        semantic.combined_items(),
+        options.log_max_bytes,
+    );
     Ok(if rendered.markers == 0 {
         MergeOutcome::Resolved
     } else {
         MergeOutcome::ManualResolution
     })
+}
+
+fn resolve_log_path(work_dir: &Path, custom: Option<&Path>) -> PathBuf {
+    match custom {
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(path) => work_dir.join(path),
+        None => work_dir.join(log::FILE_NAME),
+    }
+}
+
+fn chunk_list(indices: &[usize]) -> String {
+    let numbers: Vec<String> = indices
+        .iter()
+        .map(|index| (index + 1).to_string())
+        .collect();
+    if numbers.len() == 1 {
+        format!("chunk {}", numbers[0])
+    } else {
+        format!("chunks {}", numbers.join(", "))
+    }
 }
 
 // A clean merge only needs AST analysis when both sides changed the file
@@ -274,7 +381,7 @@ fn decide(
             diagnostics,
             "git-weld:   chunk {}: {}",
             entry.chunk + 1,
-            describe(&entry.decision, entry.cached)
+            describe(&entry.decision, entry.cached, options.threshold)
         );
     }
     Some(Decisions {
@@ -364,14 +471,16 @@ fn report_outcome(
 }
 
 // Logging failures are reported but never change the merge result.
+#[allow(clippy::too_many_arguments)]
 fn write_log(
     diagnostics: &mut dyn Write,
-    work_dir: &Path,
+    log_file: &Path,
     path: &Path,
     chunks: &[Chunk],
     decisions: &Decisions,
     takes: &[Option<Version>],
     rendered: &Rendered,
+    log_max_bytes: Option<u64>,
 ) {
     let time = log::now();
     let records: Vec<Record> = decisions
@@ -394,18 +503,74 @@ fn write_log(
             }
         })
         .collect();
-    if let Err(error) = log::append(&work_dir.join(log::FILE_NAME), &records) {
+    if let Err(error) = log::append_with_rotation(log_file, &records, log_max_bytes) {
+        let display = log_file.strip_prefix(".").unwrap_or(log_file);
         let _ = writeln!(
             diagnostics,
             "git-weld: cannot write {}: {error}",
-            log::FILE_NAME
+            display.display()
         );
     }
 }
 
-// Items that both sides changed but the line merge combined (Q9 of the
-// blueprint tracker) are never sent to a model. A note points them out,
-// since combined edits can still clash in meaning.
+fn write_combined_log(
+    diagnostics: &mut dyn Write,
+    log_file: &Path,
+    path: &Path,
+    combined_items: &[DivergedItem],
+    log_max_bytes: Option<u64>,
+) {
+    if combined_items.is_empty() {
+        return;
+    }
+    let time = log::now();
+    let records: Vec<CombinedRecord> = combined_items
+        .iter()
+        .map(|diverged| {
+            let change = match diverged.kind {
+                Divergence::BothAdded => "added",
+                _ => "changed",
+            };
+            let divergence = match diverged.kind {
+                Divergence::BothModified => "BothModified",
+                Divergence::BothAdded => "BothAdded",
+                Divergence::ModifiedInOursDeletedInTheirs => "ModifiedInOursDeletedInTheirs",
+                Divergence::DeletedInOursModifiedInTheirs => "DeletedInOursModifiedInTheirs",
+            };
+            let lines = diverged
+                .ours
+                .as_ref()
+                .or(diverged.theirs.as_ref())
+                .or(diverged.base.as_ref())
+                .map(|location| Lines::from(location.lines.clone()));
+            CombinedRecord {
+                time: time.clone(),
+                kind: "combined",
+                file: path.display().to_string(),
+                item: diverged.item.clone(),
+                divergence,
+                lines,
+                note: format!(
+                    "both sides {change} {}, but the edits do not overlap, \
+                     so they were merged line by line",
+                    diverged.item
+                ),
+            }
+        })
+        .collect();
+    if let Err(error) = log::append_with_rotation(log_file, &records, log_max_bytes) {
+        let display = log_file.strip_prefix(".").unwrap_or(log_file);
+        let _ = writeln!(
+            diagnostics,
+            "git-weld: cannot write {}: {error}",
+            display.display()
+        );
+    }
+}
+
+// Items that both sides changed but the line merge combined are never sent to
+// a model. A note points them out, since combined edits can still clash in
+// meaning.
 fn note_combined_items(diagnostics: &mut dyn Write, combined_items: &[DivergedItem]) {
     for diverged in combined_items {
         let change = match diverged.kind {
@@ -421,19 +586,17 @@ fn note_combined_items(diagnostics: &mut dyn Write, combined_items: &[DivergedIt
     }
 }
 
-fn describe(decision: &Decision, cached: bool) -> String {
+fn describe(decision: &Decision, cached: bool, threshold: f64) -> String {
     let source = if cached { " (cached)" } else { "" };
     let mut text = format!(
         "{}{source}, confidence {}",
         decision.decision, decision.confidence
     );
     if decision.decision != MergeAction::Manual {
-        if decision.is_auto_resolvable() {
-            text.push_str(&format!(", above the {AUTO_RESOLVE_THRESHOLD} threshold"));
+        if decision.is_auto_resolvable_with(threshold) {
+            text.push_str(&format!(", above the {threshold} threshold"));
         } else {
-            text.push_str(&format!(
-                ", not above the {AUTO_RESOLVE_THRESHOLD} threshold"
-            ));
+            text.push_str(&format!(", not above the {threshold} threshold"));
         }
     }
     let reason = decision

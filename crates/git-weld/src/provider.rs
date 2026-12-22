@@ -3,14 +3,20 @@
 //! ([`evaluate_with_cache`]), and loading a provider by the name given to
 //! `--provider`.
 
+mod clef;
+mod gemini;
 mod http;
 mod jev;
 mod mock;
 mod ollama;
+mod openai;
 
+pub use clef::ClefProvider;
+pub use gemini::GeminiProvider;
 pub use jev::JevProvider;
 pub use mock::MockProvider;
 pub use ollama::OllamaProvider;
+pub use openai::OpenAiProvider;
 
 use crate::{
     cache::{self, Cache},
@@ -38,11 +44,14 @@ pub const AUTO_RESOLVE_THRESHOLD: f64 = 0.95;
 pub const MANUAL: &str = "manual";
 
 /// Every name that [`load`] accepts.
-pub const PROVIDERS: [&str; 4] = [
+pub const PROVIDERS: [&str; 7] = [
+    ClefProvider::NAME,
+    GeminiProvider::NAME,
     JevProvider::NAME,
     MANUAL,
     MockProvider::NAME,
     OllamaProvider::NAME,
+    OpenAiProvider::NAME,
 ];
 
 /// Looks up configuration such as API keys; `std::env::var` in the driver.
@@ -243,7 +252,13 @@ impl Decision {
     /// Whether the decision is confident enough to resolve its chunk without
     /// a person: `TakeOurs` or `TakeTheirs` above [`AUTO_RESOLVE_THRESHOLD`].
     pub fn is_auto_resolvable(&self) -> bool {
-        self.decision != MergeAction::Manual && self.confidence.value() > AUTO_RESOLVE_THRESHOLD
+        self.is_auto_resolvable_with(AUTO_RESOLVE_THRESHOLD)
+    }
+
+    /// Whether the decision is confident enough to resolve its chunk without
+    /// a person using an explicit confidence `threshold` (strictly greater).
+    pub fn is_auto_resolvable_with(&self, threshold: f64) -> bool {
+        self.decision != MergeAction::Manual && self.confidence.value() > threshold
     }
 }
 
@@ -515,12 +530,18 @@ pub fn load(name: &str, env: Env) -> Result<Option<Box<dyn SystemOneProvider>>, 
 
     if name.eq_ignore_ascii_case(MANUAL) {
         Ok(None)
+    } else if name.eq_ignore_ascii_case(ClefProvider::NAME) {
+        boxed(ClefProvider::NAME, ClefProvider::from_env(env))
+    } else if name.eq_ignore_ascii_case(GeminiProvider::NAME) {
+        boxed(GeminiProvider::NAME, GeminiProvider::from_env(env))
     } else if name.eq_ignore_ascii_case(JevProvider::NAME) {
         boxed(JevProvider::NAME, JevProvider::from_env(env))
     } else if name.eq_ignore_ascii_case(MockProvider::NAME) {
         boxed(MockProvider::NAME, MockProvider::from_env(env))
     } else if name.eq_ignore_ascii_case(OllamaProvider::NAME) {
         boxed(OllamaProvider::NAME, OllamaProvider::from_env(env))
+    } else if name.eq_ignore_ascii_case(OpenAiProvider::NAME) {
+        boxed(OpenAiProvider::NAME, OpenAiProvider::from_env(env))
     } else {
         Err(LoadError::Unknown(name.to_owned()))
     }
@@ -707,6 +728,8 @@ mod tests {
         assert!(!decision(MergeAction::TakeOurs, AUTO_RESOLVE_THRESHOLD).is_auto_resolvable());
         assert!(!decision(MergeAction::TakeTheirs, 0.5).is_auto_resolvable());
         assert!(!decision(MergeAction::Manual, 1.0).is_auto_resolvable());
+        assert!(decision(MergeAction::TakeOurs, 0.99).is_auto_resolvable_with(0.98));
+        assert!(!decision(MergeAction::TakeOurs, 0.98).is_auto_resolvable_with(0.98));
     }
 
     struct Fixed(Vec<Decision>);
@@ -783,8 +806,12 @@ mod tests {
     #[test]
     fn loads_providers_by_name() {
         let configured = test_env(&[
+            ("CLOUDFLARE_API_TOKEN", "cf-token"),
+            ("CLOUDFLARE_ACCOUNT_ID", "acct-1"),
+            ("GEMINI_API_KEY", "gm-key"),
             ("TYPESAFE_API_KEY", "ts-key"),
             ("OLLAMA_MODEL", "kev:0.8b-bf16"),
+            ("OPENAI_API_KEY", "sk-key"),
             (
                 MockProvider::ENV,
                 r#"{"decision": "Manual", "confidence": 1, "reason": ""}"#,
@@ -794,6 +821,16 @@ mod tests {
 
         assert!(load("manual", &empty).unwrap().is_none());
         assert!(load("Manual", &empty).unwrap().is_none());
+        assert_eq!(load("clef", &configured).unwrap().unwrap().name(), "clef");
+        assert_eq!(load("CLEF", &configured).unwrap().unwrap().name(), "clef");
+        assert_eq!(
+            load("gemini", &configured).unwrap().unwrap().name(),
+            "gemini"
+        );
+        assert_eq!(
+            load("GEMINI", &configured).unwrap().unwrap().name(),
+            "gemini"
+        );
         assert_eq!(load("jev", &configured).unwrap().unwrap().name(), "jev");
         assert_eq!(load("JEV", &configured).unwrap().unwrap().name(), "jev");
         assert_eq!(load("mock", &configured).unwrap().unwrap().name(), "mock");
@@ -805,7 +842,25 @@ mod tests {
             load("OLLAMA", &configured).unwrap().unwrap().name(),
             "ollama"
         );
+        assert_eq!(
+            load("openai", &configured).unwrap().unwrap().name(),
+            "openai"
+        );
+        assert_eq!(
+            load("OPENAI", &configured).unwrap().unwrap().name(),
+            "openai"
+        );
 
+        let error = load("clef", &empty).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "provider clef is unavailable: CLOUDFLARE_API_TOKEN is not set"
+        );
+        let error = load("gemini", &empty).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "provider gemini is unavailable: GEMINI_API_KEY is not set"
+        );
         let error = load("jev", &empty).err().unwrap();
         assert_eq!(
             error.to_string(),
@@ -821,12 +876,19 @@ mod tests {
             error.to_string(),
             "provider ollama is unavailable: OLLAMA_MODEL is not set"
         );
-        for name in ["clef", "sap-rst", "jev2"] {
+        let error = load("openai", &empty).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "provider openai is unavailable: OPENAI_API_KEY is not set"
+        );
+        for name in ["unknown-provider", "sap-rst", "jev2"] {
             let error = load(name, &configured).err().unwrap();
             assert_eq!(error, LoadError::Unknown(name.to_owned()));
             assert_eq!(
                 error.to_string(),
-                format!("unknown provider `{name}` (available: jev, manual, mock, ollama)")
+                format!(
+                    "unknown provider `{name}` (available: clef, gemini, jev, manual, mock, ollama, openai)"
+                )
             );
         }
     }

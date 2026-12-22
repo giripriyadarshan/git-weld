@@ -1,63 +1,14 @@
-use super::{Language, Location};
+use super::{Language, Location, lang};
 use std::{
     borrow::Cow,
     cmp::Reverse,
     collections::{HashMap, HashSet},
     fmt::Write,
     ops::{Range, RangeInclusive},
-    sync::OnceLock,
 };
-use tree_sitter::{Node, Query, QueryCursor, StreamingIterator, Tree};
+use tree_sitter::{Node, Tree};
 
 const TOP_LEVEL: &str = "(top level)";
-
-const RUST_REFERENCES_QUERY: &str = r#"
-[
-  (type_identifier) @name
-  (call_expression
-    function: [
-      (identifier) @name
-      (field_expression
-        field: (field_identifier) @name)
-      (scoped_identifier
-        name: (identifier) @name)
-      (generic_function
-        function: [
-          (identifier) @name
-          (field_expression
-            field: (field_identifier) @name)
-          (scoped_identifier
-            name: (identifier) @name)
-        ])
-    ])
-  (scoped_identifier
-    path: (identifier) @name)
-  (scoped_type_identifier
-    path: (identifier) @name)
-  (macro_invocation
-    macro: (identifier) @name)
-  (arguments
-    (identifier) @name)
-]
-"#;
-
-const PYTHON_REFERENCES_QUERY: &str = r#"
-[
-  (call
-    function: [
-      (identifier) @name
-      (attribute
-        attribute: (identifier) @name)
-    ])
-  (attribute
-    object: (identifier) @name)
-  (type) @type_expr
-  (argument_list
-    (identifier) @name)
-  (decorator
-    (identifier) @name)
-]
-"#;
 
 // One level of an item's identity, such as `fn get` inside `impl Counter`.
 // `occurrence` separates repeated names in the same body, such as a Python
@@ -69,10 +20,25 @@ pub(super) struct Segment {
     occurrence: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ReferenceKind {
+    Type,
+    CallOrValue,
+    Method,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Reference {
     pub(super) bytes: Range<usize>,
     pub(super) name: String,
+    pub(super) kind: ReferenceKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ItemKind {
+    TypeOrContainer,
+    Method,
+    FunctionOrValue,
 }
 
 // Containers (impl, trait, mod and extern blocks, and classes) leave their
@@ -82,6 +48,7 @@ pub(super) struct Item {
     pub(super) key: Vec<Segment>,
     pub(super) path: String,
     pub(super) name: Option<String>,
+    pub(super) kind: ItemKind,
     pub(super) signature: Option<String>,
     pub(super) location: Location,
     pub(super) fingerprint: String,
@@ -107,14 +74,14 @@ struct Name {
     display: String,
 }
 
-struct NameBuilder<'source> {
+pub(super) struct NameBuilder<'source> {
     language: Language,
     source: &'source str,
     name: Name,
 }
 
 impl NameBuilder<'_> {
-    fn node(&mut self, node: Option<Node>) {
+    pub(super) fn node(&mut self, node: Option<Node>) {
         if let Some(node) = node {
             write_node(
                 &mut self.name.key,
@@ -129,7 +96,7 @@ impl NameBuilder<'_> {
         }
     }
 
-    fn text(&mut self, text: &str) {
+    pub(super) fn text(&mut self, text: &str) {
         push_field(&mut self.name.key, 'S', text);
         self.name.display.push_str(text);
     }
@@ -141,6 +108,7 @@ pub(super) fn extract(language: Language, source: &str, tree: &Tree) -> Vec<Item
         key: Vec::new(),
         path: TOP_LEVEL.to_owned(),
         name: None,
+        kind: ItemKind::TypeOrContainer,
         signature: None,
         location: Location {
             node_kind: root.kind().to_owned(),
@@ -167,7 +135,7 @@ pub(super) fn extract(language: Language, source: &str, tree: &Tree) -> Vec<Item
         let mut cursor = body.node.walk();
 
         for child in body.node.named_children(&mut cursor) {
-            if is_trivia(language, child) {
+            if lang::is_trivia(language, child) {
                 trivia.push(child);
                 continue;
             }
@@ -207,11 +175,13 @@ pub(super) fn extract(language: Language, source: &str, tree: &Tree) -> Vec<Item
                 None => fingerprint(language, source, &leading, child, &HashSet::new()),
             };
             let (item_name, signature) =
-                extract_signature(language, source, start.start_byte(), child);
+                lang::extract_signature(language, source, start.start_byte(), child);
+            let kind = lang::item_kind(language, child);
             items.push(Item {
                 key,
                 path,
                 name: item_name,
+                kind,
                 signature,
                 location: Location {
                     node_kind: child.kind().to_owned(),
@@ -245,9 +215,8 @@ pub(super) fn extract(language: Language, source: &str, tree: &Tree) -> Vec<Item
     items
 }
 
-// Comments (and Rust outer attributes) belong to the item that follows them.
-fn is_trivia(language: Language, node: Node) -> bool {
-    node.is_extra() || (language == Language::Rust && node.kind() == "attribute_item")
+pub(super) fn references(language: Language, source: &str, tree: &Tree) -> Vec<Reference> {
+    lang::references(language, source, tree)
 }
 
 fn describe<'tree>(language: Language, source: &str, node: Node<'tree>) -> Declaration<'tree> {
@@ -256,11 +225,7 @@ fn describe<'tree>(language: Language, source: &str, node: Node<'tree>) -> Decla
         source,
         name: Name::default(),
     };
-    let described = match language {
-        Language::Rust => describe_rust(&mut name, node),
-        Language::Python => describe_python(&mut name, node),
-    };
-    match described {
+    match lang::describe(language, &mut name, node) {
         Some((label, body)) => Declaration {
             label: label.to_owned(),
             name: name.name,
@@ -271,154 +236,6 @@ fn describe<'tree>(language: Language, source: &str, node: Node<'tree>) -> Decla
             name: Name::default(),
             body: None,
         },
-    }
-}
-
-fn describe_rust<'tree>(
-    name: &mut NameBuilder,
-    node: Node<'tree>,
-) -> Option<(&'static str, Option<Node<'tree>>)> {
-    let field = |field: &str| node.child_by_field_name(field);
-    let named = match node.kind() {
-        "function_item" | "function_signature_item" => Some("fn"),
-        "struct_item" => Some("struct"),
-        "enum_item" => Some("enum"),
-        "union_item" => Some("union"),
-        "trait_item" => Some("trait"),
-        "mod_item" => Some("mod"),
-        "const_item" => Some("const"),
-        "static_item" => Some("static"),
-        "type_item" | "associated_type" => Some("type"),
-        "macro_definition" => Some("macro_rules!"),
-        "extern_crate_declaration" => Some("extern crate"),
-        _ => None,
-    };
-
-    let label = if let Some(label) = named {
-        name.node(field("name"));
-        label
-    } else {
-        match node.kind() {
-            "impl_item" => {
-                if let Some(implemented) = field("trait") {
-                    name.node(Some(implemented));
-                    name.text(" for ");
-                }
-                name.node(field("type"));
-                "impl"
-            }
-            "foreign_mod_item" => {
-                let mut cursor = node.walk();
-                let abi = node
-                    .named_children(&mut cursor)
-                    .find(|child| child.kind() == "extern_modifier")
-                    .and_then(|modifier| modifier.named_child(0));
-                name.node(abi);
-                "extern"
-            }
-            "use_declaration" => {
-                match field("argument") {
-                    Some(argument) if argument.kind() == "scoped_use_list" => {
-                        name.node(argument.child_by_field_name("path"));
-                        name.text("::{..}");
-                    }
-                    Some(argument) if argument.kind() == "use_list" => name.text("{..}"),
-                    argument => name.node(argument),
-                }
-                "use"
-            }
-            "macro_invocation" => {
-                name.node(field("macro"));
-                name.text("!");
-                "macro"
-            }
-            "expression_statement" => {
-                let invocation = node
-                    .named_child(0)
-                    .filter(|child| child.kind() == "macro_invocation")?;
-                name.node(invocation.child_by_field_name("macro"));
-                name.text("!");
-                "macro"
-            }
-            "inner_attribute_item" => {
-                let path = node
-                    .named_child(0)
-                    .filter(|attribute| attribute.kind() == "attribute")
-                    .and_then(|attribute| attribute.named_child(0));
-                name.node(path);
-                "inner attribute"
-            }
-            _ => return None,
-        }
-    };
-
-    let body = matches!(
-        node.kind(),
-        "impl_item" | "trait_item" | "mod_item" | "foreign_mod_item"
-    )
-    .then(|| field("body"))
-    .flatten()
-    .filter(|body| body.kind() == "declaration_list");
-    Some((label, body))
-}
-
-fn describe_python<'tree>(
-    name: &mut NameBuilder,
-    node: Node<'tree>,
-) -> Option<(&'static str, Option<Node<'tree>>)> {
-    let field = |field: &str| node.child_by_field_name(field);
-    match node.kind() {
-        // Decorators stay part of the item; identity comes from the definition.
-        "decorated_definition" => describe_python(name, field("definition")?),
-        "function_definition" => {
-            name.node(field("name"));
-            Some(("def", None))
-        }
-        "class_definition" => {
-            name.node(field("name"));
-            Some(("class", field("body")))
-        }
-        "import_statement" => {
-            let mut cursor = node.walk();
-            for (index, imported) in node.children_by_field_name("name", &mut cursor).enumerate() {
-                if index > 0 {
-                    name.text(", ");
-                }
-                name.node(Some(imported));
-            }
-            Some(("import", None))
-        }
-        "future_import_statement" => {
-            name.text("__future__");
-            Some(("from", None))
-        }
-        "import_from_statement" => {
-            name.node(field("module_name"));
-            Some(("from", None))
-        }
-        "expression_statement" => {
-            let expression = node.named_child(0)?;
-            match expression.kind() {
-                "assignment" | "augmented_assignment" => {
-                    name.node(expression.child_by_field_name("left"));
-                    Some(("variable", None))
-                }
-                "call" => {
-                    name.node(expression.child_by_field_name("function"));
-                    Some(("call", None))
-                }
-                _ => None,
-            }
-        }
-        "if_statement" => {
-            name.node(field("condition"));
-            Some(("if", None))
-        }
-        "type_alias_statement" => {
-            name.node(field("left"));
-            Some(("type", None))
-        }
-        _ => None,
     }
 }
 
@@ -448,8 +265,8 @@ fn fingerprint(
     output
 }
 
-struct Frame<'tree> {
-    node: Node<'tree>,
+pub(super) struct Frame<'tree> {
+    pub(super) node: Node<'tree>,
     end: usize,
     commas: usize,
     // Set after a comma that may be an optional trailing comma. It collects
@@ -479,7 +296,7 @@ fn write_node(
     root: Node,
     skip: &HashSet<usize>,
 ) {
-    if is_ignored(language, root) {
+    if lang::is_ignored(language, root) {
         return;
     }
     if is_atomic(language, root) {
@@ -506,7 +323,7 @@ fn write_node(
                     None => &mut *output,
                 };
                 push_gap(target, gap);
-                if !skipped && !is_ignored(language, node) {
+                if !skipped && !lang::is_ignored(language, node) {
                     write_leaf(target, source, node);
                 }
             } else {
@@ -520,12 +337,12 @@ fn write_node(
 
                 if is_comma(node) {
                     frame.commas += 1;
-                    if may_drop_trailing_comma(language, frame.node) {
+                    if lang::may_drop_trailing_comma(language, frame.node) {
                         frame.pending = Some(String::new());
                     } else {
                         write_comma(output);
                     }
-                } else if !is_ignored(language, node) {
+                } else if !lang::is_ignored(language, node) {
                     if is_atomic(language, node) {
                         write_leaf(output, source, node);
                     } else {
@@ -568,20 +385,7 @@ fn close_frame(output: &mut String, language: Language, source: &str, frame: &Fr
 }
 
 fn is_atomic(language: Language, node: Node) -> bool {
-    node.child_count() == 0
-        || node.is_extra()
-        || matches!(
-            (language, node.kind()),
-            (
-                Language::Rust,
-                "string_literal" | "raw_string_literal" | "char_literal"
-            ) | (Language::Python, "string")
-        )
-}
-
-fn is_ignored(language: Language, node: Node) -> bool {
-    language == Language::Python
-        && (node.kind() == "line_continuation" || (!node.is_named() && node.kind() == ";"))
+    node.child_count() == 0 || node.is_extra() || lang::is_atomic(language, node)
 }
 
 fn is_comma(node: Node) -> bool {
@@ -592,55 +396,11 @@ fn is_closer(node: Node) -> bool {
     !node.is_named() && matches!(node.kind(), ")" | "]" | "}" | ">" | "|")
 }
 
-// Trailing commas can matter in Rust macro token trees and in Python 2 print
-// statements, so they are always kept there.
-fn may_drop_trailing_comma(language: Language, parent: Node) -> bool {
-    match language {
-        Language::Rust => !parent.kind().starts_with("token_"),
-        Language::Python => !matches!(parent.kind(), "print_statement" | "exec_statement"),
-    }
-}
-
 // A trailing comma after two or more elements never changes the meaning. After
 // a single element it can (`(u8,)` is a tuple type and `x[a,]` indexes with a
 // tuple), so there it is only dropped in lists where it is always optional.
 fn trailing_comma_is_optional(language: Language, frame: &Frame) -> bool {
-    frame.commas >= 2
-        || match language {
-            Language::Rust => matches!(
-                frame.node.kind(),
-                "arguments"
-                    | "parameters"
-                    | "closure_parameters"
-                    | "type_arguments"
-                    | "type_parameters"
-                    | "field_declaration_list"
-                    | "ordered_field_declaration_list"
-                    | "field_initializer_list"
-                    | "enum_variant_list"
-                    | "use_list"
-                    | "where_clause"
-                    | "array_expression"
-                    | "tuple_struct_pattern"
-                    | "struct_pattern"
-                    | "slice_pattern"
-                    | "match_arm"
-                    | "last_match_arm"
-            ),
-            Language::Python => matches!(
-                frame.node.kind(),
-                "argument_list"
-                    | "parameters"
-                    | "lambda_parameters"
-                    | "list"
-                    | "set"
-                    | "dictionary"
-                    | "import_from_statement"
-                    | "future_import_statement"
-                    | "list_pattern"
-                    | "type_parameter"
-            ),
-        }
+    frame.commas >= 2 || lang::trailing_comma_is_optional(language, frame)
 }
 
 fn write_leaf(output: &mut String, source: &str, node: Node) {
@@ -680,7 +440,7 @@ fn push_field(output: &mut String, tag: char, value: &str) {
     output.push_str(value);
 }
 
-fn text<'source>(source: &'source str, node: Node) -> Cow<'source, str> {
+pub(super) fn text<'source>(source: &'source str, node: Node) -> Cow<'source, str> {
     let range = node.byte_range();
     match source.get(range.clone()) {
         Some(text) => Cow::Borrowed(text),
@@ -692,88 +452,7 @@ fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub(super) fn references(language: Language, source: &str, tree: &Tree) -> Vec<Reference> {
-    static RUST_QUERY: OnceLock<Query> = OnceLock::new();
-    static PYTHON_QUERY: OnceLock<Query> = OnceLock::new();
-
-    let query = match language {
-        Language::Rust => RUST_QUERY.get_or_init(|| {
-            Query::new(&Language::Rust.grammar(), RUST_REFERENCES_QUERY)
-                .expect("valid Rust reference query")
-        }),
-        Language::Python => PYTHON_QUERY.get_or_init(|| {
-            Query::new(&Language::Python.grammar(), PYTHON_REFERENCES_QUERY)
-                .expect("valid Python reference query")
-        }),
-    };
-
-    let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(query, tree.root_node(), source.as_bytes());
-    let mut collected = Vec::new();
-    let mut seen = HashSet::new();
-
-    while let Some(matched) = matches.next() {
-        for capture in matched.captures() {
-            let node = capture.node;
-            if language == Language::Python && node.kind() == "type" {
-                collect_python_type_identifiers(source, node, &mut seen, &mut collected);
-                continue;
-            }
-            if is_declaration_name(node) {
-                continue;
-            }
-            let raw = text(source, node);
-            let resolved = if language == Language::Rust && raw == "Self" {
-                enclosing_impl_type(source, node)
-            } else {
-                Some(raw.into_owned())
-            };
-            if let Some(name) = resolved
-                && !name.is_empty()
-                && seen.insert((node.start_byte(), node.end_byte(), name.clone()))
-            {
-                collected.push(Reference {
-                    bytes: node.byte_range(),
-                    name,
-                });
-            }
-        }
-    }
-
-    collected.sort_by_key(|reference| (reference.bytes.start, reference.bytes.end));
-    collected
-}
-
-fn collect_python_type_identifiers(
-    source: &str,
-    root: Node,
-    seen: &mut HashSet<(usize, usize, String)>,
-    collected: &mut Vec<Reference>,
-) {
-    let mut cursor = root.walk();
-    loop {
-        let node = cursor.node();
-        if node.kind() == "identifier" {
-            let name = text(source, node).into_owned();
-            if !name.is_empty() && seen.insert((node.start_byte(), node.end_byte(), name.clone())) {
-                collected.push(Reference {
-                    bytes: node.byte_range(),
-                    name,
-                });
-            }
-        }
-        if cursor.goto_first_child() {
-            continue;
-        }
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() || cursor.node().id() == root.id() {
-                return;
-            }
-        }
-    }
-}
-
-fn is_declaration_name(node: Node) -> bool {
+pub(super) fn is_declaration_name(node: Node) -> bool {
     let Some(parent) = node.parent() else {
         return false;
     };
@@ -796,224 +475,7 @@ fn is_declaration_name(node: Node) -> bool {
     ) && parent.child_by_field_name("name").map(|n| n.id()) == Some(node.id())
 }
 
-fn enclosing_impl_type(source: &str, mut node: Node) -> Option<String> {
-    while let Some(parent) = node.parent() {
-        if parent.kind() == "impl_item" {
-            let ty = parent.child_by_field_name("type")?;
-            return first_type_identifier(source, ty);
-        }
-        node = parent;
-    }
-    None
-}
-
-fn first_type_identifier(source: &str, root: Node) -> Option<String> {
-    let mut cursor = root.walk();
-    loop {
-        let node = cursor.node();
-        if node.kind() == "type_identifier" {
-            return Some(text(source, node).into_owned());
-        }
-        if cursor.goto_first_child() {
-            continue;
-        }
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() || cursor.node().id() == root.id() {
-                return None;
-            }
-        }
-    }
-}
-
-fn extract_signature(
-    language: Language,
-    source: &str,
-    start_byte: usize,
-    node: Node,
-) -> (Option<String>, Option<String>) {
-    match language {
-        Language::Rust => extract_rust_signature(source, start_byte, node),
-        Language::Python => extract_python_signature(source, start_byte, node),
-    }
-}
-
-fn extract_rust_signature(
-    source: &str,
-    start_byte: usize,
-    node: Node,
-) -> (Option<String>, Option<String>) {
-    let item_name = match node.kind() {
-        "impl_item" => node
-            .child_by_field_name("type")
-            .and_then(|ty| first_type_identifier(source, ty)),
-        _ => node
-            .child_by_field_name("name")
-            .map(|n| text(source, n).into_owned())
-            .filter(|s| !s.is_empty()),
-    };
-
-    let signature = match node.kind() {
-        "function_item" => {
-            let end = node
-                .child_by_field_name("body")
-                .map_or(node.end_byte(), |body| body.start_byte());
-            Some(slice_signature(source, start_byte..end))
-        }
-        "function_signature_item"
-        | "struct_item"
-        | "enum_item"
-        | "union_item"
-        | "type_item"
-        | "associated_type"
-        | "const_item"
-        | "static_item" => Some(slice_signature(source, start_byte..node.end_byte())),
-        "trait_item" | "impl_item" | "mod_item" | "foreign_mod_item" => {
-            Some(rust_container_signature(source, start_byte, node))
-        }
-        _ => None,
-    };
-
-    (item_name, signature.filter(|s| !s.is_empty()))
-}
-
-fn rust_container_signature(source: &str, start_byte: usize, node: Node) -> String {
-    let Some(body) = node.child_by_field_name("body") else {
-        return slice_signature(source, start_byte..node.end_byte());
-    };
-    let header = slice_signature(source, start_byte..body.start_byte());
-    let mut members = Vec::new();
-    let mut trivia: Vec<Node> = Vec::new();
-    let mut cursor = body.walk();
-
-    for child in body.named_children(&mut cursor) {
-        if is_trivia(Language::Rust, child) {
-            trivia.push(child);
-            continue;
-        }
-        let member_start = trivia.first().copied().unwrap_or(child).start_byte();
-        trivia.clear();
-        let member = match child.kind() {
-            "function_item" => {
-                let end = child
-                    .child_by_field_name("body")
-                    .map_or(child.end_byte(), |block| block.start_byte());
-                format!("{};", slice_signature(source, member_start..end))
-            }
-            "function_signature_item"
-            | "associated_type"
-            | "const_item"
-            | "static_item"
-            | "type_item"
-            | "struct_item"
-            | "enum_item"
-            | "union_item" => slice_signature(source, member_start..child.end_byte()),
-            _ => continue,
-        };
-        if !member.is_empty() {
-            members.push(indent_lines(&member, "    "));
-        }
-    }
-
-    if members.is_empty() {
-        format!("{header} {{}}")
-    } else {
-        format!("{header} {{\n{}\n}}", members.join("\n"))
-    }
-}
-
-fn extract_python_signature(
-    source: &str,
-    start_byte: usize,
-    node: Node,
-) -> (Option<String>, Option<String>) {
-    let definition = if node.kind() == "decorated_definition" {
-        let Some(inner) = node.child_by_field_name("definition") else {
-            return (None, None);
-        };
-        inner
-    } else {
-        node
-    };
-
-    let item_name = definition
-        .child_by_field_name("name")
-        .map(|n| text(source, n).into_owned())
-        .filter(|s| !s.is_empty());
-
-    let signature = match definition.kind() {
-        "function_definition" => Some(python_header(source, start_byte, definition)),
-        "class_definition" => Some(python_class_signature(source, start_byte, definition)),
-        _ => None,
-    };
-
-    (item_name, signature.filter(|s| !s.is_empty()))
-}
-
-fn python_header(source: &str, start_byte: usize, definition: Node) -> String {
-    let end = match definition.child_by_field_name("body") {
-        Some(body) => {
-            let mut end = body.start_byte();
-            let mut prev = body.prev_sibling();
-            while let Some(sibling) = prev {
-                if !sibling.is_extra() {
-                    end = sibling.end_byte();
-                    break;
-                }
-                prev = sibling.prev_sibling();
-            }
-            end
-        }
-        None => definition.end_byte(),
-    };
-    slice_signature(source, start_byte..end)
-}
-
-fn python_class_signature(source: &str, start_byte: usize, definition: Node) -> String {
-    let header = python_header(source, start_byte, definition);
-    let Some(body) = definition.child_by_field_name("body") else {
-        return header;
-    };
-
-    let mut members = Vec::new();
-    let mut trivia: Vec<Node> = Vec::new();
-    let mut cursor = body.walk();
-
-    for child in body.named_children(&mut cursor) {
-        if is_trivia(Language::Python, child) {
-            trivia.push(child);
-            continue;
-        }
-        let member_start = trivia.first().copied().unwrap_or(child).start_byte();
-        trivia.clear();
-        let inner = if child.kind() == "decorated_definition" {
-            child.child_by_field_name("definition").unwrap_or(child)
-        } else {
-            child
-        };
-        let member = match inner.kind() {
-            "function_definition" => Some(python_header(source, member_start, inner)),
-            "expression_statement" => inner.named_child(0).and_then(|expr| {
-                matches!(expr.kind(), "assignment" | "augmented_assignment")
-                    .then(|| slice_signature(source, member_start..child.end_byte()))
-            }),
-            "type_alias_statement" => Some(slice_signature(source, member_start..child.end_byte())),
-            _ => None,
-        };
-        if let Some(member) = member
-            && !member.is_empty()
-        {
-            members.push(indent_lines(&member, "    "));
-        }
-    }
-
-    if members.is_empty() {
-        header
-    } else {
-        format!("{header}\n{}", members.join("\n"))
-    }
-}
-
-fn slice_signature(source: &str, bytes: Range<usize>) -> String {
+pub(super) fn slice_signature(source: &str, bytes: Range<usize>) -> String {
     let mut start = bytes.start.min(source.len());
     while start > 0 && matches!(source.as_bytes()[start - 1], b' ' | b'\t') {
         start -= 1;
@@ -1052,7 +514,7 @@ pub(super) fn dedent(text: &str) -> String {
         .join("\n")
 }
 
-fn indent_lines(text: &str, prefix: &str) -> String {
+pub(super) fn indent_lines(text: &str, prefix: &str) -> String {
     text.lines()
         .map(|line| {
             if line.is_empty() {
@@ -1071,7 +533,7 @@ mod tests {
     use std::collections::BTreeMap;
     use tree_sitter::Parser;
 
-    fn items(language: Language, source: &str) -> Vec<Item> {
+    fn parse(language: Language, source: &str) -> Tree {
         let mut parser = Parser::new();
         parser.set_language(&language.grammar()).unwrap();
         let tree = parser.parse(source, None).unwrap();
@@ -1079,6 +541,11 @@ mod tests {
             !tree.root_node().has_error(),
             "invalid test input:\n{source}"
         );
+        tree
+    }
+
+    fn items(language: Language, source: &str) -> Vec<Item> {
+        let tree = parse(language, source);
         extract(language, source, &tree)
     }
 
@@ -1165,6 +632,148 @@ thread_local! {
                 outline_row("mod tests > fn works", "function_item", "#[test]"),
                 outline_row("macro thread_local!", "macro_invocation", "thread_local! {"),
             ]
+        );
+    }
+
+    #[test]
+    fn extracts_go_items_and_signatures() {
+        let source = "\
+package demo
+
+import \"fmt\"
+
+// Store keeps values.
+type Store struct {
+    count int
+}
+
+func (s *Store) Get() int {
+    return s.count
+}
+
+func Helper(s *Store) string {
+    return fmt.Sprintf(\"%d\", s.Get())
+}
+";
+        let extracted = items(Language::Go, source);
+        let paths: Vec<&str> = extracted.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "(top level)",
+                "package demo",
+                "import \"fmt\"",
+                "type Store",
+                "func (Store) Get",
+                "func Helper",
+            ]
+        );
+        let get = extracted
+            .iter()
+            .find(|i| i.path == "func (Store) Get")
+            .unwrap();
+        assert_eq!(get.kind, ItemKind::Method);
+        assert_eq!(get.signature.as_deref(), Some("func (s *Store) Get() int"));
+        let store = extracted.iter().find(|i| i.path == "type Store").unwrap();
+        assert_eq!(store.kind, ItemKind::TypeOrContainer);
+        assert!(
+            store
+                .signature
+                .as_deref()
+                .unwrap()
+                .starts_with("// Store keeps values.")
+        );
+
+        let refs = references(Language::Go, source, &parse(Language::Go, source));
+        assert!(
+            refs.iter()
+                .any(|r| r.name == "Store" && r.kind == ReferenceKind::Type)
+        );
+        assert!(
+            refs.iter()
+                .any(|r| r.name == "Get" && r.kind == ReferenceKind::Method)
+        );
+    }
+
+    #[test]
+    fn extracts_js_ts_and_tsx_items_and_compiles_all_reference_queries() {
+        let js = "\
+import { log } from './log';
+
+export class Widget {
+    render(x) {
+        return new Box(x);
+    }
+}
+
+export const helper = (w) => {
+    return w.render(1);
+};
+";
+        let js_items = items(Language::JavaScript, js);
+        let js_paths: Vec<&str> = js_items.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(
+            js_paths,
+            [
+                "(top level)",
+                "import './log'",
+                "class Widget",
+                "class Widget > method render",
+                "const helper",
+            ]
+        );
+        let js_refs = references(Language::JavaScript, js, &parse(Language::JavaScript, js));
+        assert!(
+            js_refs
+                .iter()
+                .any(|r| r.name == "Box" && r.kind == ReferenceKind::Type)
+        );
+        assert!(
+            js_refs
+                .iter()
+                .any(|r| r.name == "render" && r.kind == ReferenceKind::Method)
+        );
+
+        let ts = "\
+export interface User {
+    id: number;
+}
+
+export function greet(user: User): string {
+    return `hi ${user.id}`;
+}
+";
+        let ts_items = items(Language::TypeScript, ts);
+        assert!(ts_items.iter().any(|i| i.path == "interface User"));
+        let greet = ts_items
+            .iter()
+            .find(|i| i.path == "function greet")
+            .unwrap();
+        assert_eq!(
+            greet.signature.as_deref(),
+            Some("export function greet(user: User): string")
+        );
+        let ts_refs = references(Language::TypeScript, ts, &parse(Language::TypeScript, ts));
+        assert!(
+            ts_refs
+                .iter()
+                .any(|r| r.name == "User" && r.kind == ReferenceKind::Type)
+        );
+
+        let tsx = "\
+function Badge({ label }: { label: string }) {
+    return <span>{label}</span>;
+}
+
+export function App() {
+    return <Badge label=\"ok\" />;
+}
+";
+        let tsx_refs = references(Language::Tsx, tsx, &parse(Language::Tsx, tsx));
+        assert!(
+            tsx_refs
+                .iter()
+                .any(|r| r.name == "Badge" && r.kind == ReferenceKind::Type)
         );
     }
 

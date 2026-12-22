@@ -13,10 +13,14 @@ use support::{Response, Server};
 use tempfile::{TempDir, tempdir};
 
 // Settings that would let the caller's environment leak into a test.
-const SETTINGS: [&str; 10] = [
+const SETTINGS: [&str; 24] = [
     "WELD_PROVIDER",
     "WELD_TIMEOUT",
     "WELD_NO_CACHE",
+    "WELD_THRESHOLD",
+    "WELD_DRY_RUN",
+    "WELD_LOG_PATH",
+    "WELD_LOG_MAX_BYTES",
     "WELD_MOCK_DECISION",
     "TYPESAFE_API_KEY",
     "TYPESAFE_BASE_URL",
@@ -24,6 +28,16 @@ const SETTINGS: [&str; 10] = [
     "OLLAMA_MODEL",
     "OLLAMA_HOST",
     "OLLAMA_API_KEY",
+    "GEMINI_API_KEY",
+    "GEMINI_BASE_URL",
+    "GEMINI_DECISION_MODEL",
+    "CLOUDFLARE_API_TOKEN",
+    "CLOUDFLARE_ACCOUNT_ID",
+    "CLOUDFLARE_BASE_URL",
+    "CLOUDFLARE_CLEF_MODEL",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "OPENAI_MODEL",
 ];
 
 const RUST_BASE: &str = "fn alpha() -> u32 {\n    1\n}\n\nfn beta() -> u32 {\n    2\n}\n";
@@ -134,16 +148,9 @@ impl MergeFixture {
         let base = self.path("base");
         let ours = self.path("ours");
         let theirs = self.path("theirs");
-        let options = DriverOptions {
-            base: &base,
-            ours: &ours,
-            theirs: &theirs,
-            path: Path::new(logical_path),
-            provider: provider_name,
-            timeout: Duration::from_secs(10),
-            no_cache,
-            marker_size: 7,
-        };
+        let mut options = DriverOptions::new(&base, &ours, &theirs, Path::new(logical_path));
+        options.provider = provider_name;
+        options.no_cache = no_cache;
         let values: HashMap<String, String> = env_pairs
             .iter()
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
@@ -467,7 +474,7 @@ fn analysis_failures_still_fall_back_to_manual_resolution() {
             "a\n",
             "b\n",
             "c\n",
-            "unsupported file type (supported: .rs, .py)",
+            "unsupported file type (supported: .rs, .py, .go, .js, .jsx, .mjs, .cjs, .ts, .tsx, .mts, .cts)",
         ),
         (
             "app.py",
@@ -691,8 +698,16 @@ fn invalid_provider_answers_fall_back_to_manual_resolution() {
 fn unknown_or_unconfigured_providers_fall_back_to_manual_resolution() {
     for (provider, message) in [
         (
+            "unknown-provider",
+            "unknown provider `unknown-provider` (available: clef, gemini, jev, manual, mock, ollama, openai)",
+        ),
+        (
             "clef",
-            "unknown provider `clef` (available: jev, manual, mock, ollama)",
+            "provider clef is unavailable: CLOUDFLARE_API_TOKEN is not set",
+        ),
+        (
+            "gemini",
+            "provider gemini is unavailable: GEMINI_API_KEY is not set",
         ),
         (
             "jev",
@@ -705,6 +720,10 @@ fn unknown_or_unconfigured_providers_fall_back_to_manual_resolution() {
         (
             "ollama",
             "provider ollama is unavailable: OLLAMA_MODEL is not set",
+        ),
+        (
+            "openai",
+            "provider openai is unavailable: OPENAI_API_KEY is not set",
         ),
     ] {
         let fixture = MergeFixture::rust_conflict(false);
@@ -2009,7 +2028,11 @@ fn run_driver_in_process_handles_clean_merge_and_combined_item_notes() {
         fixture.result(),
         base.replace("= 1", "= 10").replace("= 3", "= 30")
     );
-    assert!(fixture.log().is_empty());
+    let log = fixture.log();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0]["kind"], "combined");
+    assert_eq!(log[0]["item"], "fn alpha");
+    assert_eq!(log[0]["divergence"], "BothModified");
 }
 
 #[test]
@@ -2157,4 +2180,524 @@ fn run_driver_in_process_rolls_back_all_chunks_when_stitched_syntax_fails() {
     assert_eq!(log.len(), 2);
     assert_eq!(log[0]["resolved"], json!(false));
     assert_eq!(log[1]["resolved"], json!(false));
+}
+
+#[test]
+fn gemini_clef_and_openai_providers_work_through_cli() {
+    let gemini_server = Server::start(vec![Response::new(
+        200,
+        json!({
+            "answers": {
+                "chunk_0": {
+                    "choice": "TakeOurs",
+                    "confidence": 0.99,
+                    "probabilities": {"Manual": 0.0, "TakeOurs": 0.99, "TakeTheirs": 0.01}
+                }
+            }
+        })
+        .to_string(),
+    )]);
+    let fixture = MergeFixture::rust_conflict(false);
+    let (code, diagnostics) = exit(
+        fixture
+            .command_for("src/lib.rs")
+            .args(["--provider", "gemini"])
+            .env("GEMINI_API_KEY", "gm-test-key")
+            .env("GEMINI_BASE_URL", gemini_server.url())
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(code, Some(0), "{diagnostics}");
+    assert_eq!(fixture.result(), rust_versions(false).0);
+    assert_eq!(gemini_server.requests()[0].path, "/v1beta/decisions");
+    assert_eq!(
+        gemini_server.requests()[0].header("x-goog-api-key"),
+        Some("gm-test-key")
+    );
+
+    let clef_server = Server::start(vec![Response::new(
+        200,
+        json!({
+            "success": true,
+            "result": {
+                "model": "clef-2",
+                "answers": {
+                    "chunk_0": {
+                        "type": "choice",
+                        "choice": "TakeTheirs",
+                        "confidence": 0.98,
+                        "probabilities": {"Manual": 0.01, "TakeOurs": 0.01, "TakeTheirs": 0.98}
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )]);
+    let fixture = MergeFixture::rust_conflict(false);
+    let (code, diagnostics) = exit(
+        fixture
+            .command_for("src/lib.rs")
+            .args(["--provider", "clef"])
+            .env("CLOUDFLARE_API_TOKEN", "cf-test-token")
+            .env("CLOUDFLARE_ACCOUNT_ID", "acct-1")
+            .env("CLOUDFLARE_BASE_URL", clef_server.url())
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(code, Some(0), "{diagnostics}");
+    assert_eq!(fixture.result(), rust_versions(false).1);
+
+    let openai_server = Server::start(vec![Response::new(
+        200,
+        json!({
+            "model": "local-llm",
+            "choices": [{
+                "message": {
+                    "content": r#"{"decisions":[{"decision":"TakeOurs","confidence":0.97,"reason":"ok"}]}"#
+                }
+            }]
+        })
+        .to_string(),
+    )]);
+    let fixture = MergeFixture::rust_conflict(false);
+    let (code, diagnostics) = exit(
+        fixture
+            .command_for("src/lib.rs")
+            .args(["--provider", "openai"])
+            .env("OPENAI_BASE_URL", openai_server.url())
+            .env("OPENAI_MODEL", "local-llm")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(code, Some(0), "{diagnostics}");
+    assert_eq!(fixture.result(), rust_versions(false).0);
+}
+
+#[test]
+fn git_invokes_driver_for_go_typescript_and_javascript_conflicts() {
+    for (path, contents, item) in [
+        (
+            "server.go",
+            [
+                "package main\n\nfunc answer() int {\n\treturn 0\n}\n",
+                "package main\n\nfunc answer() int {\n\treturn 1\n}\n",
+                "package main\n\nfunc answer() int {\n\treturn 2\n}\n",
+            ],
+            "func answer",
+        ),
+        (
+            "app.ts",
+            [
+                "export function answer(): number {\n  return 0;\n}\n",
+                "export function answer(): number {\n  return 1;\n}\n",
+                "export function answer(): number {\n  return 2;\n}\n",
+            ],
+            "function answer",
+        ),
+        (
+            "app.js",
+            [
+                "export function answer() {\n  return 0;\n}\n",
+                "export function answer() {\n  return 1;\n}\n",
+                "export function answer() {\n  return 2;\n}\n",
+            ],
+            "function answer",
+        ),
+    ] {
+        let directory = conflicted_repository(path, contents, &driver("", "--provider manual"));
+        let repository = directory.path();
+        let ext = Path::new(path).extension().unwrap().to_str().unwrap();
+        fs::write(
+            repository.join(".gitattributes"),
+            format!("*.{ext} merge=git-weld conflict-marker-size=11\n"),
+        )
+        .unwrap();
+        git_success(repository, &["add", ".gitattributes"]);
+        git_success(repository, &["commit", "--quiet", "-m", "attrs"]);
+
+        let output = git(repository, &["merge", "--no-edit", "theirs"]);
+        assert_eq!(output.status.code(), Some(1), "{path}: {output:?}");
+        let diagnostics = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            diagnostics.contains(&format!(
+                "git-weld: {path}: 1 conflict in 1 chunk (provider: manual):\n\
+                 git-weld:   chunk 1: {item}\n"
+            )),
+            "{path}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn cli_supports_threshold_dry_run_custom_labels_and_log_rotation() {
+    // Stricter threshold blocks 0.97, looser threshold allows 0.90.
+    let fixture = MergeFixture::rust_conflict(false);
+    let (code, diagnostics) = exit(
+        fixture
+            .mock_command(&decision("TakeOurs", 0.97, "fairly sure"))
+            .args(["--threshold", "0.98"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(code, Some(1));
+    assert!(
+        diagnostics.contains("not above the 0.98 threshold"),
+        "{diagnostics}"
+    );
+
+    let fixture = MergeFixture::rust_conflict(false);
+    let (code, diagnostics) = exit(
+        fixture
+            .mock_command(&decision("TakeOurs", 0.90, "confident"))
+            .args(["--threshold", "0.85"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(code, Some(0));
+    assert!(
+        diagnostics.contains("above the 0.85 threshold"),
+        "{diagnostics}"
+    );
+
+    // Invalid threshold exits 2 and preserves ours.
+    let fixture = MergeFixture::new();
+    let output = fixture
+        .command()
+        .args(["--threshold", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(fs::read(fixture.path("ours")).unwrap(), b"ours\n");
+
+    // Dry run logs decision with resolved=false and keeps conflict markers.
+    let fixture = MergeFixture::rust_conflict(false);
+    let (code, diagnostics) = exit(
+        fixture
+            .mock_command(&decision("TakeOurs", 0.99, "would resolve"))
+            .arg("--dry-run")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(code, Some(1));
+    assert!(
+        diagnostics.contains("dry-run mode enabled"),
+        "{diagnostics}"
+    );
+    assert_eq!(fixture.result(), rust_conflict_result(false));
+    assert_eq!(fixture.log()[0]["resolved"], json!(false));
+
+    // Custom conflict labels (including leading-hyphen labels).
+    let fixture = MergeFixture::new();
+    let (code, _) = exit(
+        fixture
+            .command()
+            .args([
+                "--base-label",
+                "-ancestor",
+                "--ours-label",
+                "main",
+                "--theirs-label",
+                "feature",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        fixture.result(),
+        "<<<<<<< main\nours\n||||||| -ancestor\nbase\n=======\ntheirs\n>>>>>>> feature\n"
+    );
+
+    // Custom --log-path and --log-max-bytes rotation.
+    let fixture = MergeFixture::rust_conflict(false);
+    let custom_log = fixture.path("logs/decisions.jsonl");
+    for _ in 0..2 {
+        fs::write(fixture.path("ours"), rust_versions(false).0).unwrap();
+        let (code, _) = exit(
+            fixture
+                .mock_command(&decision("TakeOurs", 0.99, "rotate me"))
+                .arg("--log-path")
+                .arg(&custom_log)
+                .args(["--log-max-bytes", "100"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(code, Some(0));
+    }
+    assert!(custom_log.is_file());
+    assert!(fixture.path("logs/decisions.jsonl.1").is_file());
+}
+
+#[test]
+fn run_driver_selective_rollback_preserves_independent_resolved_chunk() {
+    let base = "\
+class A:
+    def f(self):
+        return 1
+
+    def g(self):
+        return 2
+
+
+x = 0
+
+
+def other():
+    return 10
+";
+    let ours = "\
+class A:
+    def f(self):
+        return 10
+
+
+
+x = 0
+
+
+def other():
+    return 20
+";
+    let theirs = "\
+class A:
+
+    def g(self):
+        return 20
+
+
+x = 0
+
+
+def other():
+    return 30
+";
+    let fixture = MergeFixture::with_contents(base, ours, theirs);
+    let mock_decisions = format!(
+        "[{}, {}, {}]",
+        decision("TakeTheirs", 0.99, "delete f"),
+        decision("TakeOurs", 0.99, "delete g"),
+        decision("TakeOurs", 0.99, "keep ours other")
+    );
+    let (outcome, diagnostics) = fixture.run_in_process(
+        "app.py",
+        "mock",
+        false,
+        &[("WELD_MOCK_DECISION", &mock_decisions)],
+    );
+    assert_eq!(outcome.unwrap(), MergeOutcome::ManualResolution);
+    assert!(
+        diagnostics.contains("so chunks 1, 2 kept conflict markers"),
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics.contains("resolved 1 of 3 chunks"),
+        "{diagnostics}"
+    );
+    let log = fixture.log();
+    assert_eq!(log[0]["resolved"], json!(false));
+    assert_eq!(log[1]["resolved"], json!(false));
+    assert_eq!(log[2]["resolved"], json!(true));
+}
+
+#[test]
+fn init_doctor_and_cache_subcommands_work_end_to_end() {
+    let directory = tempdir().unwrap();
+    let repo = directory.path();
+    git_success(
+        repo,
+        &["init", "--quiet", "--initial-branch=main", "--template="],
+    );
+
+    let run_cli = |args: &[&str], envs: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_git-weld"));
+        for setting in SETTINGS {
+            cmd.env_remove(setting);
+        }
+        cmd.current_dir(repo).args(args);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+
+    // `init` is idempotent.
+    let first = run_cli(
+        &["init", "--provider", "gemini", "--threshold", "0.97"],
+        &[],
+    );
+    assert!(first.status.success(), "{first:?}");
+    let attrs_once = fs::read_to_string(repo.join(".gitattributes")).unwrap();
+    let exclude_once = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+    assert!(attrs_once.contains("*.go merge=git-weld"));
+    assert!(attrs_once.contains("*.ts merge=git-weld"));
+    assert!(exclude_once.contains(".git-weld.log"));
+
+    let second = run_cli(
+        &["init", "--provider", "gemini", "--threshold", "0.97"],
+        &[],
+    );
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(
+        fs::read_to_string(repo.join(".gitattributes")).unwrap(),
+        attrs_once
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join(".git/info/exclude")).unwrap(),
+        exclude_once
+    );
+
+    let cfg = git(
+        repo,
+        &["config", "--local", "--get", "merge.git-weld.driver"],
+    );
+    let driver_cfg = String::from_utf8(cfg.stdout).unwrap();
+    assert!(driver_cfg.contains("--base-label %S"), "{driver_cfg}");
+    assert!(driver_cfg.contains("--provider gemini"), "{driver_cfg}");
+    assert!(driver_cfg.contains("--threshold 0.97"), "{driver_cfg}");
+
+    // `doctor` offline and `--live` against local server.
+    let doc_ok = run_cli(&["doctor", "--provider", "manual"], &[]);
+    assert!(doc_ok.status.success(), "{doc_ok:?}");
+
+    let server = Server::start(vec![Response::new(
+        200,
+        json!({
+            "answers": {
+                "chunk_0": {
+                    "choice": "Manual",
+                    "confidence": 0.9,
+                    "probabilities": {"Manual": 0.9, "TakeOurs": 0.05, "TakeTheirs": 0.05}
+                }
+            }
+        })
+        .to_string(),
+    )]);
+    let doc_live = run_cli(
+        &["doctor", "--provider", "gemini", "--live"],
+        &[
+            ("GEMINI_API_KEY", "gm-key"),
+            ("GEMINI_BASE_URL", &server.url()),
+        ],
+    );
+    assert!(doc_live.status.success(), "{doc_live:?}");
+    assert!(
+        String::from_utf8(doc_live.stdout)
+            .unwrap()
+            .contains("[ok] live probe:")
+    );
+
+    // `cache` stats / prune / clear.
+    let stats_out = run_cli(&["cache", "stats", "--json"], &[]);
+    assert!(stats_out.status.success(), "{stats_out:?}");
+    let stats: Value = serde_json::from_slice(&stats_out.stdout).unwrap();
+    assert_eq!(stats["total_entries"], 0);
+    assert!(run_cli(&["cache", "prune"], &[]).status.success());
+    assert!(run_cli(&["cache", "clear"], &[]).status.success());
+}
+
+#[test]
+fn eval_subcommand_replays_merge_commits_and_reports_metrics() {
+    let directory = tempdir().unwrap();
+    let repo = directory.path();
+    git_success(
+        repo,
+        &["init", "--quiet", "--initial-branch=main", "--template="],
+    );
+    git_success(repo, &["config", "user.name", "git-weld tests"]);
+    git_success(repo, &["config", "user.email", "git-weld@example.invalid"]);
+    git_success(repo, &["config", "commit.gpgsign", "false"]);
+    git_success(repo, &["config", "core.autocrlf", "false"]);
+
+    let make_merge =
+        |file: &str, base: &str, ours: &str, theirs: &str, merged: &str, branch: &str| {
+            fs::write(repo.join(file), base).unwrap();
+            git_success(repo, &["add", file]);
+            git_success(
+                repo,
+                &["commit", "--quiet", "-m", &format!("base {branch}")],
+            );
+            git_success(repo, &["checkout", "--quiet", "-b", branch]);
+            fs::write(repo.join(file), theirs).unwrap();
+            git_success(
+                repo,
+                &["commit", "--quiet", "-am", &format!("theirs {branch}")],
+            );
+            git_success(repo, &["checkout", "--quiet", "main"]);
+            fs::write(repo.join(file), ours).unwrap();
+            git_success(
+                repo,
+                &["commit", "--quiet", "-am", &format!("ours {branch}")],
+            );
+            let _ = git(repo, &["merge", "--no-commit", "--no-ff", branch]);
+            fs::write(repo.join(file), merged).unwrap();
+            git_success(repo, &["add", file]);
+            git_success(
+                repo,
+                &["commit", "--quiet", "-m", &format!("merge {branch}")],
+            );
+        };
+
+    // Merge 1: resolved as TakeOurs.
+    make_merge(
+        "m1.rs",
+        "fn a() -> u32 {\n    0\n}\n",
+        "fn a() -> u32 {\n    1\n}\n",
+        "fn a() -> u32 {\n    2\n}\n",
+        "fn a() -> u32 {\n    1\n}\n",
+        "b1",
+    );
+    // Merge 2: resolved as TakeTheirs.
+    make_merge(
+        "m2.rs",
+        "fn b() -> u32 {\n    0\n}\n",
+        "fn b() -> u32 {\n    1\n}\n",
+        "fn b() -> u32 {\n    2\n}\n",
+        "fn b() -> u32 {\n    2\n}\n",
+        "b2",
+    );
+    // Merge 3: manually combined.
+    make_merge(
+        "m3.rs",
+        "fn c() -> u32 {\n    0\n}\n",
+        "fn c() -> u32 {\n    1\n}\n",
+        "fn c() -> u32 {\n    2\n}\n",
+        "fn c() -> u32 {\n    1 + 2\n}\n",
+        "b3",
+    );
+
+    // Mock always answers TakeOurs at 0.99: TP=1 (m1), FP=2 (m2 & m3), precision=1/3.
+    let json_out = Command::new(env!("CARGO_BIN_EXE_git-weld"))
+        .current_dir(repo)
+        .args(["eval", "--provider", "mock", "--json"])
+        .env(
+            "WELD_MOCK_DECISION",
+            decision("TakeOurs", 0.99, "always ours"),
+        )
+        .output()
+        .unwrap();
+    assert!(json_out.status.success(), "{json_out:?}");
+    let report: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(report["commits_scanned"], 3);
+    assert_eq!(report["chunks_evaluated"], 3);
+    assert_eq!(report["ground_truth"]["take_ours"], 1);
+    assert_eq!(report["ground_truth"]["take_theirs"], 1);
+    assert_eq!(report["ground_truth"]["manual"], 1);
+    assert_eq!(report["auto_resolved"], 3);
+    assert_eq!(report["true_positives"], 1);
+    assert_eq!(report["false_positives"], 2);
+    assert_eq!(report["calibration"][3]["count"], 3);
+    assert_eq!(report["calibration"][3]["correct"], 1);
+
+    let table_out = Command::new(env!("CARGO_BIN_EXE_git-weld"))
+        .current_dir(repo)
+        .args(["eval", "--provider", "manual"])
+        .output()
+        .unwrap();
+    assert!(table_out.status.success(), "{table_out:?}");
+    let table = String::from_utf8(table_out.stdout).unwrap();
+    assert!(table.contains("commits scanned: 3"), "{table}");
+    assert!(
+        table.contains("TakeOurs=1, TakeTheirs=1, Manual=1"),
+        "{table}"
+    );
 }

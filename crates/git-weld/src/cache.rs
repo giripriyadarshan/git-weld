@@ -12,6 +12,7 @@ use crate::{
     state::SemanticState,
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -29,6 +30,17 @@ pub const TTL_SECONDS: u64 = 30 * 24 * 60 * 60;
 
 const CACHE_KEY_VERSION: &[u8] = b"git-weld-cache-v1";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Summary of the SQLite decision cache state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CacheStats {
+    pub path: PathBuf,
+    pub total_entries: usize,
+    pub active_entries: usize,
+    pub expired_entries: usize,
+    pub size_bytes: u64,
+    pub ttl_seconds: u64,
+}
 
 pub struct Cache {
     connection: Connection,
@@ -73,6 +85,59 @@ impl Cache {
     /// Stores `decision` under `key` and prunes expired rows.
     pub fn put(&self, key: &[u8; 32], decision: &Decision) {
         self.put_at(key, decision, now_seconds());
+    }
+
+    /// Returns statistics for the decision cache located at `path`.
+    pub fn stats(&self, path: &Path) -> Option<CacheStats> {
+        self.stats_at(path, now_seconds())
+    }
+
+    /// Deletes all expired rows and returns the number removed.
+    pub fn prune(&self) -> Option<usize> {
+        self.prune_at(now_seconds())
+    }
+
+    /// Deletes every cached decision and returns the number removed.
+    pub fn clear(&self) -> Option<usize> {
+        self.connection.execute("DELETE FROM decisions", []).ok()
+    }
+
+    fn stats_at(&self, path: &Path, now: u64) -> Option<CacheStats> {
+        let cutoff = i64::try_from(now.saturating_sub(TTL_SECONDS)).unwrap_or(0);
+        let total_i64: i64 = self
+            .connection
+            .query_row("SELECT COUNT(*) FROM decisions", [], |row| row.get(0))
+            .ok()?;
+        let expired_i64: i64 = self
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM decisions WHERE created_at <= ?1",
+                params![cutoff],
+                |row| row.get(0),
+            )
+            .ok()?;
+        let total_entries = usize::try_from(total_i64).ok()?;
+        let expired_entries = usize::try_from(expired_i64).ok()?;
+        let active_entries = total_entries.saturating_sub(expired_entries);
+        let size_bytes = fs::metadata(path).map_or(0, |meta| meta.len());
+        Some(CacheStats {
+            path: path.to_path_buf(),
+            total_entries,
+            active_entries,
+            expired_entries,
+            size_bytes,
+            ttl_seconds: TTL_SECONDS,
+        })
+    }
+
+    fn prune_at(&self, now: u64) -> Option<usize> {
+        let cutoff = i64::try_from(now.saturating_sub(TTL_SECONDS)).unwrap_or(0);
+        self.connection
+            .execute(
+                "DELETE FROM decisions WHERE created_at <= ?1",
+                params![cutoff],
+            )
+            .ok()
     }
 
     fn get_at(&self, key: &[u8; 32], now: u64) -> Option<Decision> {
@@ -293,6 +358,58 @@ mod tests {
         cache.put_at(&key_b, &decision, t0 + TTL_SECONDS + 1);
         assert_eq!(cache.get_at(&key_a, t0 + 1), None);
         assert_eq!(cache.get_at(&key_b, t0 + TTL_SECONDS + 2), Some(decision));
+    }
+
+    #[test]
+    fn reports_stats_prunes_expired_and_clears_entries() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("git-weld/cache");
+        let cache = Cache::open(&db_path).unwrap();
+        let state = sample_state("src/lib.rs", 0, "fn alpha() { 10 }", "fn alpha() { 20 }");
+        let key_old = chunk_key("jev:jev-latest:v1", &state, 0);
+        let key_new = chunk_key("jev:jev-1.13.0:v1", &state, 0);
+        let decision = Decision::new(MergeAction::TakeOurs, Confidence::new(0.98).unwrap(), "ok");
+
+        let t0 = 1_700_000_000;
+        cache.put_at(&key_old, &decision, t0);
+        cache.put_at(&key_new, &decision, t0 + TTL_SECONDS + 10);
+
+        // `put_at` already prunes expired rows on write, so insert an expired row directly
+        // to test `stats_at` and `prune_at` explicitly.
+        let raw_expired = [9_u8; 32];
+        cache
+            .connection
+            .execute(
+                "INSERT INTO decisions (key, decision, confidence, reason, created_at)
+                 VALUES (?1, 'Manual', 0.5, 'old', ?2)",
+                params![raw_expired.as_slice(), t0 as i64],
+            )
+            .unwrap();
+
+        let stats = cache.stats_at(&db_path, t0 + TTL_SECONDS + 20).unwrap();
+        assert_eq!(stats.total_entries, 2);
+        assert_eq!(stats.active_entries, 1);
+        assert_eq!(stats.expired_entries, 1);
+        assert!(stats.size_bytes > 0);
+        assert_eq!(stats.ttl_seconds, TTL_SECONDS);
+
+        assert_eq!(cache.prune_at(t0 + TTL_SECONDS + 20), Some(1));
+        assert_eq!(
+            cache
+                .stats_at(&db_path, t0 + TTL_SECONDS + 20)
+                .unwrap()
+                .total_entries,
+            1
+        );
+
+        assert_eq!(cache.clear(), Some(1));
+        assert_eq!(
+            cache
+                .stats_at(&db_path, t0 + TTL_SECONDS + 20)
+                .unwrap()
+                .total_entries,
+            0
+        );
     }
 
     #[test]

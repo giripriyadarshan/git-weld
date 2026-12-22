@@ -1,21 +1,25 @@
 //! `.git-weld.log`: one JSON object per line for every decision a provider
-//! made, so that editor plugins can show the reasoning next to the code.
+//! made (and any non-overlapping diverged items combined by the line merge),
+//! so that editor plugins can show the reasoning next to the code.
 //!
-//! The driver appends to the file in its working directory, which is the top
-//! of the work tree when Git runs it. Records are never rewritten, so the
-//! newest record for a file and chunk is the one that applies.
+//! The driver appends to the configured log path (default `.git-weld.log` in
+//! its working directory, which is the top of the work tree when Git runs it).
+//! Records are only ever appended, with optional size-based rotation to
+//! `<path>.1`.
 
 use crate::provider::MergeAction;
 use serde::Serialize;
 use std::{
+    ffi::OsString,
     fs::{self, OpenOptions},
     io::{self, Write},
     ops::RangeInclusive,
-    path::Path,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) const FILE_NAME: &str = ".git-weld.log";
+pub(crate) const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct Record {
@@ -40,6 +44,17 @@ pub(crate) struct Record {
     pub(crate) cached: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct CombinedRecord {
+    pub(crate) time: String,
+    pub(crate) kind: &'static str,
+    pub(crate) file: String,
+    pub(crate) item: String,
+    pub(crate) divergence: &'static str,
+    pub(crate) lines: Option<Lines>,
+    pub(crate) note: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Lines {
     pub(crate) start: usize,
@@ -55,12 +70,54 @@ impl From<RangeInclusive<usize>> for Lines {
     }
 }
 
-/// Appends `records` to the log at `path` in a single write, so records of
-/// drivers that run at the same time do not interleave.
-pub(crate) fn append(path: &Path, records: &[Record]) -> io::Result<()> {
+/// Appends `records` to the log at `path` in a single write, rotating `path`
+/// to `<path>.1` when appending would exceed `max_bytes` (if `Some(limit)`
+/// with `limit > 0`).
+pub(crate) fn append_with_rotation<T: Serialize>(
+    path: &Path,
+    records: &[T],
+    max_bytes: Option<u64>,
+) -> io::Result<()> {
     if records.is_empty() {
         return Ok(());
     }
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    refuse_symlink(path)?;
+
+    let mut buffer = Vec::new();
+    for record in records {
+        serde_json::to_writer(&mut buffer, record)?;
+        buffer.push(b'\n');
+    }
+
+    if let Some(limit) = max_bytes.filter(|&limit| limit > 0)
+        && let Ok(metadata) = fs::symlink_metadata(path)
+        && metadata.is_file()
+        && metadata.len() > 0
+        && metadata.len().saturating_add(buffer.len() as u64) > limit
+    {
+        let rotated = rotated_path(path);
+        refuse_symlink(&rotated)?;
+        #[cfg(windows)]
+        if rotated.exists() {
+            fs::remove_file(&rotated)?;
+        }
+        fs::rename(path, &rotated)?;
+    }
+
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?
+        .write_all(&buffer)
+}
+
+fn refuse_symlink(path: &Path) -> io::Result<()> {
     if let Ok(metadata) = fs::symlink_metadata(path)
         && metadata.file_type().is_symlink()
     {
@@ -69,16 +126,18 @@ pub(crate) fn append(path: &Path, records: &[Record]) -> io::Result<()> {
             "refusing to write through a symlink",
         ));
     }
-    let mut buffer = Vec::new();
-    for record in records {
-        serde_json::to_writer(&mut buffer, record)?;
-        buffer.push(b'\n');
-    }
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?
-        .write_all(&buffer)
+    Ok(())
+}
+
+fn rotated_path(path: &Path) -> PathBuf {
+    let mut name = OsString::from(path.as_os_str());
+    name.push(".1");
+    PathBuf::from(name)
+}
+
+#[cfg(test)]
+fn append(path: &Path, records: &[Record]) -> io::Result<()> {
+    append_with_rotation(path, records, None)
 }
 
 /// The current time in UTC, formatted as RFC 3339.
@@ -190,6 +249,53 @@ mod tests {
     }
 
     #[test]
+    fn appends_combined_records_and_creates_parent_directories() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("logs/nested/weld.log");
+        let combined = CombinedRecord {
+            time: "2026-10-12T14:42:27Z".to_owned(),
+            kind: "combined",
+            file: "src/lib.rs".to_owned(),
+            item: "fn alpha".to_owned(),
+            divergence: "BothModified",
+            lines: Some(Lines::from(1..=6)),
+            note: "both sides changed fn alpha".to_owned(),
+        };
+
+        append_with_rotation(&path, &[combined], None).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(parsed["kind"], "combined");
+        assert_eq!(parsed["item"], "fn alpha");
+        assert_eq!(parsed["divergence"], "BothModified");
+        assert_eq!(parsed["lines"], serde_json::json!({"start": 1, "end": 6}));
+    }
+
+    #[test]
+    fn rotates_log_when_size_limit_would_be_exceeded() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join(FILE_NAME);
+        let first = record(1, true);
+        let second = record(2, false);
+        let single_len = serde_json::to_vec(&first).unwrap().len() as u64 + 1;
+
+        append_with_rotation(&path, &[first], Some(single_len)).unwrap();
+        assert!(path.is_file());
+        assert!(!rotated_path(&path).exists());
+
+        append_with_rotation(&path, &[second], Some(single_len)).unwrap();
+        assert!(path.is_file());
+        assert!(rotated_path(&path).is_file());
+        let active: serde_json::Value =
+            serde_json::from_str(fs::read_to_string(&path).unwrap().trim()).unwrap();
+        let backup: serde_json::Value =
+            serde_json::from_str(fs::read_to_string(rotated_path(&path)).unwrap().trim()).unwrap();
+        assert_eq!(active["chunk"], 2);
+        assert_eq!(backup["chunk"], 1);
+    }
+
+    #[test]
     fn does_not_create_the_log_without_records() {
         let directory = tempdir().unwrap();
         let path = directory.path().join(FILE_NAME);
@@ -200,20 +306,19 @@ mod tests {
     }
 
     #[test]
-    fn reports_files_it_cannot_write() {
+    fn reports_directory_path_it_cannot_write() {
         let directory = tempdir().unwrap();
+        let log_dir = directory.path().join(FILE_NAME);
+        fs::create_dir(&log_dir).unwrap();
 
-        let error = append(
-            &directory.path().join("missing").join(FILE_NAME),
-            &[record(1, true)],
-        );
+        let error = append(&log_dir, &[record(1, true)]);
 
-        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(error.is_err());
     }
 
     #[cfg(unix)]
     #[test]
-    fn refuses_to_write_through_a_symlink() {
+    fn refuses_to_write_or_rotate_through_a_symlink() {
         let directory = tempdir().unwrap();
         let target = directory.path().join("outside.txt");
         fs::write(&target, "unchanged\n").unwrap();
@@ -221,8 +326,17 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
         let error = append(&link, &[record(1, true)]).unwrap_err();
-
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "unchanged\n");
+
+        fs::remove_file(&link).unwrap();
+        let rec = record(1, true);
+        let single_len = serde_json::to_vec(&rec).unwrap().len() as u64 + 1;
+        append_with_rotation(&link, std::slice::from_ref(&rec), Some(single_len)).unwrap();
+        std::os::unix::fs::symlink(&target, rotated_path(&link)).unwrap();
+
+        let rotate_error = append_with_rotation(&link, &[rec], Some(single_len)).unwrap_err();
+        assert_eq!(rotate_error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(fs::read_to_string(&target).unwrap(), "unchanged\n");
     }
 }

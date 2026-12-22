@@ -33,7 +33,7 @@ bootstrap: |
 
 # rustc already enforces both, and CI denies its warnings, so here they only add
 # false positives: RsLiveness takes the MAX_REQUEST_BYTES constant pattern in
-# provider/jev.rs for an unused binding, and RsBorrowChecker reports moves that
+# provider/http.rs for an unused binding, and RsBorrowChecker reports moves that
 # never happen when the Docker run inspects code before its macros expand.
 exclude:
   - name: RsLiveness

@@ -42,8 +42,11 @@ similar = { version = "3", features = ["bytes"] }
 tempfile = "3"
 tokio = "1"
 tree-sitter = "0.27"
+tree-sitter-go = "0.25"
+tree-sitter-javascript = "0.25"
 tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

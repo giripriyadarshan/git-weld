@@ -65,6 +65,11 @@ jobs:
             archive: zip
             musl: false
             native: true
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            archive: zip
+            musl: false
+            native: true
     steps:
       - uses: actions/checkout@v7
 

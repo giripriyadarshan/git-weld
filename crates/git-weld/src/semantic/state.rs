@@ -2,7 +2,9 @@
 //! of every chunk that both sides changed, as plain text ([`fmt::Display`]) or
 //! as JSON ([`Serialize`]).
 
-use super::{Analysis, Chunk, Language, Outline, OutlineItem, Segment, dedent};
+use super::{
+    Analysis, Chunk, ItemKind, Language, Outline, OutlineItem, ReferenceKind, Segment, dedent,
+};
 use crate::merge::{LineMerge, Version};
 use serde::Serialize;
 use similar::TextDiff;
@@ -170,17 +172,44 @@ fn hoist_signatures(
     let mut referencing: HashMap<&[Segment], Vec<usize>> = HashMap::new();
     for (chunk_index, chunk) in chunks.iter().enumerate() {
         let mut covered: HashSet<&[Segment]> = HashSet::new();
-        let mut names: HashSet<&str> = HashSet::new();
+        let mut type_names: HashSet<&str> = HashSet::new();
+        let mut call_names: HashSet<&str> = HashSet::new();
+        let mut method_names: HashSet<&str> = HashSet::new();
+        let mut enclosing_containers: HashSet<&[Segment]> = HashSet::new();
+        let mut enclosing_method_names: HashSet<&str> = HashSet::new();
 
         for version in Version::ALL {
             let outline = analysis.outline(version);
             let span = merge.span_bytes(version, chunk.regions.clone());
-            for name in outline.referenced_names(span.clone()) {
-                names.insert(name);
+            for reference in outline.referenced_in(span.clone()) {
+                match reference.kind {
+                    ReferenceKind::Type => type_names.insert(reference.name.as_str()),
+                    ReferenceKind::CallOrValue => call_names.insert(reference.name.as_str()),
+                    ReferenceKind::Method => method_names.insert(reference.name.as_str()),
+                };
+            }
+            for &root in chunk.covered(version) {
+                let mut parent = outline.item(root).parent;
+                while let Some(index) = parent {
+                    if index == Outline::ROOT {
+                        break;
+                    }
+                    let container = outline.item(index);
+                    enclosing_containers.insert(container.key.as_slice());
+                    for &child in &container.children {
+                        let member = outline.item(child);
+                        if member.kind == ItemKind::Method
+                            && let Some(name) = member.name.as_deref()
+                        {
+                            enclosing_method_names.insert(name);
+                        }
+                    }
+                    parent = container.parent;
+                }
             }
             outline.collect_covered_keys(&span, chunk.covered(version), &chunk.items, &mut covered);
         }
-        if names.is_empty() {
+        if type_names.is_empty() && call_names.is_empty() && method_names.is_empty() {
             continue;
         }
 
@@ -191,11 +220,32 @@ fn hoist_signatures(
             .filter(|&key| {
                 by_key.iter().any(|version_map| {
                     version_map.get(key).is_some_and(|item| {
-                        item.signature.is_some()
-                            && item
-                                .name
-                                .as_deref()
-                                .is_some_and(|name| names.contains(name))
+                        let Some(name) = item.name.as_deref() else {
+                            return false;
+                        };
+                        if item.signature.is_none() {
+                            return false;
+                        }
+                        match item.kind {
+                            ItemKind::TypeOrContainer => {
+                                type_names.contains(name) || call_names.contains(name)
+                            }
+                            ItemKind::FunctionOrValue => {
+                                call_names.contains(name) || method_names.contains(name)
+                            }
+                            ItemKind::Method => {
+                                if !method_names.contains(name) {
+                                    return false;
+                                }
+                                if enclosing_method_names.contains(name) {
+                                    key.split_last().is_some_and(|(_, parent)| {
+                                        enclosing_containers.contains(parent)
+                                    })
+                                } else {
+                                    true
+                                }
+                            }
+                        }
                     })
                 })
             })
@@ -975,6 +1025,76 @@ def withdraw(account: Account, amount: int) -> int:
                 },
             ]
         );
+    }
+
+    #[test]
+    fn disambiguates_self_method_hoisting_to_enclosing_container() {
+        let base = "\
+struct Counter {
+    value: u32,
+}
+
+impl Counter {
+    fn get(&self) -> u32 {
+        self.value
+    }
+
+    fn double(&self) -> u32 {
+        self.get() * 2
+    }
+}
+
+struct Cache {
+    cached: u32,
+}
+
+impl Cache {
+    fn get(&self) -> u32 {
+        self.cached
+    }
+}
+";
+        let ours = base.replace("self.get() * 2", "self.get() + self.get()");
+        let theirs = base.replace("self.get() * 2", "self.get() * 3");
+
+        let state = state("src/lib.rs", base, &ours, &theirs);
+        let hoisted: Vec<&str> = state.signatures.iter().map(|s| s.item.as_str()).collect();
+        assert_eq!(hoisted, ["impl Counter > fn get"]);
+    }
+
+    #[test]
+    fn hoists_go_and_typescript_signatures() {
+        let go_base = "\
+package demo
+
+type Config struct {
+    Port int
+}
+
+func start(cfg Config) int {
+    return cfg.Port
+}
+";
+        let go_ours = go_base.replace("return cfg.Port", "return cfg.Port + 1");
+        let go_theirs = go_base.replace("return cfg.Port", "return cfg.Port + 2");
+        let go_state = state("server.go", go_base, &go_ours, &go_theirs);
+        assert_eq!(go_state.language, Language::Go);
+        assert_eq!(go_state.signatures[0].item, "type Config");
+
+        let ts_base = "\
+export interface User {
+    name: string;
+}
+
+export function greet(user: User): string {
+    return user.name;
+}
+";
+        let ts_ours = ts_base.replace("return user.name;", "return 'hi ' + user.name;");
+        let ts_theirs = ts_base.replace("return user.name;", "return 'hello ' + user.name;");
+        let ts_state = state("greet.ts", ts_base, &ts_ours, &ts_theirs);
+        assert_eq!(ts_state.language, Language::TypeScript);
+        assert_eq!(ts_state.signatures[0].item, "interface User");
     }
 
     #[test]

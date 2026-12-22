@@ -26,35 +26,34 @@ one file, holding every chunk the driver wants decided, and returns one
 confidence gate, stitching, conflict markers, the parse check, and the decision
 log. A provider only turns chunks into decisions.
 
-The steps below use Cloudflare's Clef as the example, one of the planned
-providers.
+The steps below use a fictional provider named `acme` as the example.
 
 ### 1. Implement the trait
 
-Create `crates/git-weld/src/provider/clef.rs`:
+   `crates/git-weld/src/provider/acme.rs`:
 
 ```rust
 use super::{Env, Evaluation, ProviderError, SystemOneProvider};
 use crate::state::SemanticState;
 use async_trait::async_trait;
 
-pub struct ClefProvider {
+pub struct AcmeProvider {
     // HTTP client, endpoint, credentials, model name, ...
 }
 
-impl ClefProvider {
-    pub const NAME: &str = "clef";
+impl AcmeProvider {
+    pub const NAME: &str = "acme";
 
     /// Reads the provider's settings through `env`.
     pub fn from_env(env: Env) -> Result<Self, ProviderError> {
-        let api_key = env("CLEF_API_KEY")
-            .ok_or_else(|| ProviderError::Config("CLEF_API_KEY is not set".to_owned()))?;
+        let api_key = env("ACME_API_KEY")
+            .ok_or_else(|| ProviderError::Config("ACME_API_KEY is not set".to_owned()))?;
         todo!("validate the settings and build the client with {api_key}")
     }
 }
 
 #[async_trait]
-impl SystemOneProvider for ClefProvider {
+impl SystemOneProvider for AcmeProvider {
     fn name(&self) -> &str {
         Self::NAME
     }
@@ -115,20 +114,21 @@ The trait uses `#[async_trait]` because the driver holds providers as
 In `crates/git-weld/src/provider.rs`:
 
 1. Declare the module next to the others and export the type:
-   `mod clef;` and `pub use clef::ClefProvider;`.
-2. Add `ClefProvider::NAME` to `PROVIDERS`, in alphabetical order. The list
+   `mod acme;` and `pub use acme::AcmeProvider;`.
+2. Add `AcmeProvider::NAME` to `PROVIDERS`, in alphabetical order. The list
    appears in the error for unknown names.
 3. Add a branch to `load` that builds the provider:
 
    ```rust
-   } else if name.eq_ignore_ascii_case(ClefProvider::NAME) {
-       boxed(ClefProvider::NAME, ClefProvider::from_env(env))
+   } else if name.eq_ignore_ascii_case(AcmeProvider::NAME) {
+       boxed(AcmeProvider::NAME, AcmeProvider::from_env(env))
    ```
 
 Names are matched ignoring ASCII case, and a provider that fails to load is
 reported on stderr while every chunk keeps its markers. Update the
-`loads_providers_by_name` test, which currently expects `clef` to be unknown,
-and the expected provider lists in `tests/merge_driver.rs`.
+`loads_providers_by_name` test and the expected provider lists in
+`tests/merge_driver.rs`. Also scrub the provider's env vars (like `GEMINI_*`,
+`CLOUDFLARE_*`, `OPENAI_*`, `TYPESAFE_*`, `OLLAMA_*`) in `SETTINGS`.
 
 ### 3. Test offline
 

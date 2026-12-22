@@ -1,15 +1,13 @@
-//! Shared System One HTTP client and `/v1/systemone` wire protocol used by
-//! [`super::JevProvider`] and [`super::OllamaProvider`].
-//!
-//! All chunks of a file go out in one `POST /v1/systemone` request: the
-//! semantic state as JSON plus one Choice question per chunk, which the
-//! backend evaluates in parallel against the same state.
+//! Shared HTTP transport, endpoint validation, priority-based hoisted
+//! signature trimming, Choice question encoding/decoding, and the
+//! `/v1/systemone` wire protocol used by [`super::JevProvider`] and
+//! [`super::OllamaProvider`].
 
 use super::{Confidence, Decision, Evaluation, MergeAction, ProviderError, error_chain};
-use crate::state::SemanticState;
+use crate::state::{SemanticState, SignatureState};
 use reqwest::{
     Client, StatusCode, Url,
-    header::{self, HeaderMap, HeaderValue},
+    header::{self, HeaderMap, HeaderName, HeaderValue},
 };
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use std::{collections::BTreeMap, fmt, net::IpAddr, time::Duration};
@@ -23,8 +21,10 @@ fn instructions(chunk: &str) -> String {
     )
 }
 
-// Jev 1.13 leans toward the first option, so the safe one comes first.
-const OPTIONS: [MergeAction; 3] = [
+// Jev 1.13 leans toward the first option, and Gemini sorts choice keys in
+// UTF-8 byte order (Manual < TakeOurs < TakeTheirs), so the safe option comes
+// first.
+pub(super) const CHOICE_OPTIONS: [MergeAction; 3] = [
     MergeAction::Manual,
     MergeAction::TakeOurs,
     MergeAction::TakeTheirs,
@@ -56,11 +56,17 @@ const PROMPT_REVISION: &str = "systemone-choice-v1";
 const MAX_ERROR_CHARS: usize = 200;
 const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 
+#[derive(Clone, Debug)]
+pub(super) struct AuthHeader {
+    pub(super) name: HeaderName,
+    pub(super) value: HeaderValue,
+}
+
 #[derive(Clone, Copy, Debug)]
-struct Retry {
-    max_retries: u32,
-    initial_backoff: Duration,
-    max_backoff: Duration,
+pub(super) struct Retry {
+    pub(super) max_retries: u32,
+    pub(super) initial_backoff: Duration,
+    pub(super) max_backoff: Duration,
 }
 
 impl Default for Retry {
@@ -84,7 +90,7 @@ impl Retry {
 pub(super) struct SystemOneClient {
     client: Client,
     endpoint: Url,
-    authorization: Option<HeaderValue>,
+    authorization: Option<AuthHeader>,
     api_key_env: &'static str,
     model: String,
     retry: Retry,
@@ -94,7 +100,7 @@ impl SystemOneClient {
     pub(super) fn new(
         endpoint: Url,
         model: String,
-        authorization: Option<HeaderValue>,
+        authorization: Option<AuthHeader>,
         api_key_env: &'static str,
     ) -> Result<Self, ProviderError> {
         let client = http_client(&endpoint)?;
@@ -133,13 +139,13 @@ impl SystemOneClient {
         struct_name: &str,
         formatter: &mut fmt::Formatter<'_>,
     ) -> fmt::Result {
-        let authorization = self.authorization.as_ref().map(|_| "[REDACTED]");
-        formatter
-            .debug_struct(struct_name)
-            .field("endpoint", &self.endpoint.as_str())
-            .field("model", &self.model)
-            .field("authorization", &authorization)
-            .finish_non_exhaustive()
+        fmt_client_debug(
+            struct_name,
+            self.endpoint.as_str(),
+            &self.model,
+            self.authorization.is_some(),
+            formatter,
+        )
     }
 
     pub(super) async fn evaluate(
@@ -147,13 +153,14 @@ impl SystemOneClient {
         state: &SemanticState,
     ) -> Result<Evaluation, ProviderError> {
         let (body, trimmed) = encode_request(&self.model, state)?;
-        let response = send_request(
+        let response = send_json_request(
             &self.client,
             &self.endpoint,
             self.authorization.as_ref(),
             self.api_key_env,
             self.retry,
             body,
+            default_http_error,
         )
         .await?;
         let decisions = decisions(&response, state.chunks.len())?;
@@ -167,8 +174,24 @@ impl fmt::Debug for SystemOneClient {
     }
 }
 
+pub(super) fn fmt_client_debug(
+    struct_name: &str,
+    endpoint: &str,
+    model: &str,
+    has_auth: bool,
+    formatter: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    let authorization = has_auth.then_some("[REDACTED]");
+    formatter
+        .debug_struct(struct_name)
+        .field("endpoint", &endpoint)
+        .field("model", &model)
+        .field("authorization", &authorization)
+        .finish_non_exhaustive()
+}
+
 fn encode_request(model: &str, state: &SemanticState) -> Result<(Vec<u8>, bool), ProviderError> {
-    let serialize = |candidate: &SemanticState| {
+    trim_and_encode(state, MAX_REQUEST_BYTES, |candidate| {
         let request = Request {
             model,
             state: candidate,
@@ -177,51 +200,134 @@ fn encode_request(model: &str, state: &SemanticState) -> Result<(Vec<u8>, bool),
         serde_json::to_vec(&request).map_err(|error| {
             ProviderError::Transport(format!("cannot encode the request: {error}"))
         })
-    };
-
-    let body = serialize(state)?;
-    if body.len() <= MAX_REQUEST_BYTES {
-        return Ok((body, false));
-    }
-
-    if !state.signatures.is_empty() {
-        let mut trimmed = state.clone();
-        while !trimmed.signatures.is_empty() {
-            let mut drop_index = 0;
-            let mut drop_size = 0;
-            for (index, signature) in trimmed.signatures.iter().enumerate() {
-                let size = serde_json::to_vec(signature).map_or(0, |bytes| bytes.len());
-                if size >= drop_size {
-                    drop_size = size;
-                    drop_index = index;
-                }
-            }
-            trimmed.signatures.remove(drop_index);
-            let candidate = serialize(&trimmed)?;
-            if candidate.len() <= MAX_REQUEST_BYTES {
-                return Ok((candidate, true));
-            }
-        }
-        let without_signatures = serialize(&trimmed)?;
-        return Err(ProviderError::TooLarge {
-            bytes: without_signatures.len(),
-            limit: MAX_REQUEST_BYTES,
-        });
-    }
-
-    Err(ProviderError::TooLarge {
-        bytes: body.len(),
-        limit: MAX_REQUEST_BYTES,
     })
 }
 
-async fn send_request(
+/// Encodes `state` within `max_bytes`, dropping hoisted signatures by priority
+/// when needed: un-fittable signatures first, then unchanged non-type items,
+/// then unchanged types/containers, and changed signatures last (ties broken
+/// by largest serialized byte size).
+pub(super) fn trim_and_encode(
+    state: &SemanticState,
+    max_bytes: usize,
+    serialize: impl Fn(&SemanticState) -> Result<Vec<u8>, ProviderError>,
+) -> Result<(Vec<u8>, bool), ProviderError> {
+    let body = serialize(state)?;
+    if body.len() <= max_bytes {
+        return Ok((body, false));
+    }
+
+    if state.signatures.is_empty() {
+        return Err(ProviderError::TooLarge {
+            bytes: body.len(),
+            limit: max_bytes,
+        });
+    }
+
+    let mut without_signatures = state.clone();
+    without_signatures.signatures.clear();
+    let base_bytes = serialize(&without_signatures)?.len();
+    if base_bytes > max_bytes {
+        return Err(ProviderError::TooLarge {
+            bytes: base_bytes,
+            limit: max_bytes,
+        });
+    }
+
+    let max_single_signature = max_bytes - base_bytes;
+    let mut trimmed = state.clone();
+    while !trimmed.signatures.is_empty() {
+        let drop_index = pick_signature_to_drop(&trimmed.signatures, max_single_signature);
+        trimmed.signatures.remove(drop_index);
+        let candidate = serialize(&trimmed)?;
+        if candidate.len() <= max_bytes {
+            return Ok((candidate, true));
+        }
+    }
+
+    Err(ProviderError::TooLarge {
+        bytes: base_bytes,
+        limit: max_bytes,
+    })
+}
+
+fn pick_signature_to_drop(signatures: &[SignatureState], max_single_signature: usize) -> usize {
+    let sizes: Vec<usize> = signatures
+        .iter()
+        .map(|signature| serde_json::to_vec(signature).map_or(0, |bytes| bytes.len()))
+        .collect();
+
+    // First drop the largest signature that cannot fit even on its own.
+    let mut unfittable: Option<(usize, usize)> = None;
+    for (index, &size) in sizes.iter().enumerate() {
+        if size > max_single_signature && unfittable.is_none_or(|(_, best)| size >= best) {
+            unfittable = Some((index, size));
+        }
+    }
+    if let Some((index, _)) = unfittable {
+        return index;
+    }
+
+    // Otherwise drop lowest priority tier first, breaking ties by largest size.
+    let mut drop_index = 0;
+    let mut drop_key = (
+        signature_priority(&signatures[0]),
+        std::cmp::Reverse(sizes[0]),
+    );
+    for (index, (signature, &size)) in signatures.iter().zip(&sizes).enumerate().skip(1) {
+        let key = (signature_priority(signature), std::cmp::Reverse(size));
+        if key <= drop_key {
+            drop_key = key;
+            drop_index = index;
+        }
+    }
+    drop_index
+}
+
+fn signature_priority(signature: &SignatureState) -> u8 {
+    if signature.signature.is_none() {
+        // Changed across base/ours/theirs: highest priority to retain.
+        return 2;
+    }
+    let item = signature.item.as_str();
+    if [
+        "struct ",
+        "enum ",
+        "union ",
+        "trait ",
+        "impl ",
+        "class ",
+        "interface ",
+        "type ",
+        "namespace ",
+    ]
+    .iter()
+    .any(|prefix| item.starts_with(prefix))
+    {
+        1
+    } else {
+        0
+    }
+}
+
+pub(super) fn default_http_error(status: StatusCode, raw_body: &str, api_key_env: &str) -> String {
+    let mut message = summarize(raw_body);
+    if status == StatusCode::UNAUTHORIZED && !api_key_env.is_empty() {
+        message = format!("{message} (check {api_key_env})")
+            .trim_start()
+            .to_owned();
+    }
+    message
+}
+
+pub(super) async fn send_json_request(
     client: &Client,
     endpoint: &Url,
-    authorization: Option<&HeaderValue>,
+    authorization: Option<&AuthHeader>,
     api_key_env: &str,
     retry: Retry,
     body: Vec<u8>,
+    format_error: impl Fn(StatusCode, &str, &str) -> String,
 ) -> Result<Vec<u8>, ProviderError> {
     let mut attempt = 0;
     loop {
@@ -231,7 +337,7 @@ async fn send_request(
             .header(header::ACCEPT, "application/json")
             .body(body.clone());
         if let Some(authorization) = authorization {
-            request = request.header(header::AUTHORIZATION, authorization.clone());
+            request = request.header(authorization.name.clone(), authorization.value.clone());
         }
         let sent = request.send().await;
         let (error, requested_wait) = match sent {
@@ -245,12 +351,8 @@ async fn send_request(
             Ok(response) => {
                 let status = response.status();
                 let wait = retry_after(response.headers());
-                let mut message = summarize(&response.text().await.unwrap_or_default());
-                if status == StatusCode::UNAUTHORIZED {
-                    message = format!("{message} (check {api_key_env})")
-                        .trim_start()
-                        .to_owned();
-                }
+                let raw_body = response.text().await.unwrap_or_default();
+                let message = format_error(status, &raw_body, api_key_env);
                 let error = ProviderError::Http {
                     status: status.as_u16(),
                     message,
@@ -283,6 +385,10 @@ pub(super) fn config(message: String) -> ProviderError {
     ProviderError::Config(message)
 }
 
+pub(super) fn invalid(message: String) -> ProviderError {
+    ProviderError::InvalidResponse(message)
+}
+
 pub(super) fn trim_model(env_name: &str, model: &str) -> Result<String, ProviderError> {
     let model = model.trim();
     if model.is_empty() {
@@ -291,7 +397,7 @@ pub(super) fn trim_model(env_name: &str, model: &str) -> Result<String, Provider
     Ok(model.to_owned())
 }
 
-pub(super) fn bearer_header(env_name: &str, api_key: &str) -> Result<HeaderValue, ProviderError> {
+fn validate_secret(env_name: &str, api_key: &str) -> Result<String, ProviderError> {
     let key = api_key.trim();
     if key.is_empty() {
         return Err(config(format!("{env_name} is empty")));
@@ -301,14 +407,37 @@ pub(super) fn bearer_header(env_name: &str, api_key: &str) -> Result<HeaderValue
             "{env_name} must be printable ASCII without spaces"
         )));
     }
-    let header_text = ["Bearer ", key].concat();
+    Ok(key.to_owned())
+}
+
+pub(super) fn bearer_header(env_name: &str, api_key: &str) -> Result<AuthHeader, ProviderError> {
+    let key = validate_secret(env_name, api_key)?;
+    let header_text = ["Bearer ", &key].concat();
     let mut value = HeaderValue::try_from(header_text)
         .map_err(|_| config(format!("{env_name} is not a valid header value")))?;
     value.set_sensitive(true);
-    Ok(value)
+    Ok(AuthHeader {
+        name: header::AUTHORIZATION,
+        value,
+    })
 }
 
-fn http_client(endpoint: &Url) -> Result<Client, ProviderError> {
+pub(super) fn api_key_header(
+    env_name: &str,
+    header_name: HeaderName,
+    api_key: &str,
+) -> Result<AuthHeader, ProviderError> {
+    let key = validate_secret(env_name, api_key)?;
+    let mut value = HeaderValue::try_from(key)
+        .map_err(|_| config(format!("{env_name} is not a valid header value")))?;
+    value.set_sensitive(true);
+    Ok(AuthHeader {
+        name: header_name,
+        value,
+    })
+}
+
+pub(super) fn http_client(endpoint: &Url) -> Result<Client, ProviderError> {
     let mut client = Client::builder().user_agent(USER_AGENT);
     if is_loopback(endpoint) {
         client = client.no_proxy();
@@ -321,16 +450,12 @@ fn http_client(endpoint: &Url) -> Result<Client, ProviderError> {
     })
 }
 
-fn invalid(message: String) -> ProviderError {
-    ProviderError::InvalidResponse(message)
-}
-
-pub(super) fn systemone_endpoint(
+pub(super) fn validate_base_url(
     name: &str,
     display_url: &str,
     candidate: &str,
 ) -> Result<Url, ProviderError> {
-    let mut url = Url::parse(candidate)
+    let url = Url::parse(candidate)
         .map_err(|error| config(format!("{name} is not a valid URL: {error}")))?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err(config(format!("{name} must not contain credentials")));
@@ -349,6 +474,15 @@ pub(super) fn systemone_endpoint(
             )));
         }
     }
+    Ok(url)
+}
+
+pub(super) fn systemone_endpoint(
+    name: &str,
+    display_url: &str,
+    candidate: &str,
+) -> Result<Url, ProviderError> {
+    let mut url = validate_base_url(name, display_url, candidate)?;
     let trimmed_path = url.path().trim_end_matches('/');
     let base_path = trimmed_path
         .strip_suffix("/v1/systemone")
@@ -359,7 +493,7 @@ pub(super) fn systemone_endpoint(
     Ok(url)
 }
 
-fn is_loopback(url: &Url) -> bool {
+pub(super) fn is_loopback(url: &Url) -> bool {
     url.host_str().is_some_and(|host| {
         host.eq_ignore_ascii_case("localhost")
             || host
@@ -396,7 +530,7 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
         })
 }
 
-fn summarize(body: &str) -> String {
+pub(super) fn summarize(body: &str) -> String {
     let text = body.split_whitespace().collect::<Vec<_>>().join(" ");
     match text.char_indices().nth(MAX_ERROR_CHARS) {
         Some((end, _)) => format!("{}...", &text[..end]),
@@ -411,12 +545,12 @@ struct Request<'a> {
     questions: Questions,
 }
 
-fn question_id(index: usize) -> String {
+pub(super) fn question_id(index: usize) -> String {
     format!("chunk_{index}")
 }
 
 // One Choice question per chunk, keyed `chunk_0`, `chunk_1`, ...
-struct Questions(usize);
+pub(super) struct Questions(pub(super) usize);
 
 impl Serialize for Questions {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -444,13 +578,13 @@ struct Question {
     criteria: Criteria,
 }
 
-// Serialized as a map in `OPTIONS` order.
+// Serialized as a map in `CHOICE_OPTIONS` order.
 struct Criteria(String);
 
 impl Serialize for Criteria {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut criteria = serializer.serialize_map(Some(OPTIONS.len()))?;
-        for option in OPTIONS {
+        let mut criteria = serializer.serialize_map(Some(CHOICE_OPTIONS.len()))?;
+        for option in CHOICE_OPTIONS {
             criteria.serialize_entry(option.as_str(), &criterion(option, &self.0))?;
         }
         criteria.end()
@@ -460,37 +594,54 @@ impl Serialize for Criteria {
 #[derive(Deserialize)]
 struct Response {
     model: String,
-    answers: BTreeMap<String, Answer>,
+    answers: BTreeMap<String, ChoiceAnswer>,
 }
 
 #[derive(Deserialize)]
-struct Answer {
-    #[serde(rename = "type")]
-    kind: String,
-    choice: Option<String>,
-    confidence: Option<f64>,
-    probabilities: Option<BTreeMap<String, f64>>,
+pub(super) struct ChoiceAnswer {
+    #[serde(rename = "type", default)]
+    pub(super) kind: Option<String>,
+    pub(super) choice: Option<String>,
+    pub(super) confidence: Option<f64>,
+    pub(super) probabilities: Option<BTreeMap<String, f64>>,
 }
 
 fn decisions(body: &[u8], count: usize) -> Result<Vec<Decision>, ProviderError> {
     let response: Response =
         serde_json::from_slice(body).map_err(|error| invalid(error.to_string()))?;
+    decode_choice_answers(&response.model, &response.answers, count, true)
+}
+
+pub(super) fn decode_choice_answers(
+    model_label: &str,
+    answers: &BTreeMap<String, ChoiceAnswer>,
+    count: usize,
+    require_type: bool,
+) -> Result<Vec<Decision>, ProviderError> {
     (0..count)
-        .map(|index| decision(&response, &question_id(index)))
+        .map(|index| decode_choice_answer(model_label, answers, &question_id(index), require_type))
         .collect()
 }
 
-fn decision(response: &Response, id: &str) -> Result<Decision, ProviderError> {
-    let answer = response
-        .answers
+fn decode_choice_answer(
+    model_label: &str,
+    answers: &BTreeMap<String, ChoiceAnswer>,
+    id: &str,
+    require_type: bool,
+) -> Result<Decision, ProviderError> {
+    let answer = answers
         .get(id)
         .ok_or_else(|| invalid(format!("answers.{id} is missing")))?;
     let missing = |field: &str| invalid(format!("answers.{id}.{field} is missing"));
-    if answer.kind != "choice" {
-        return Err(invalid(format!(
-            "answers.{id}.type is `{}`, expected `choice`",
-            answer.kind
-        )));
+    match answer.kind.as_deref() {
+        Some("choice") => {}
+        Some(other) => {
+            return Err(invalid(format!(
+                "answers.{id}.type is `{other}`, expected `choice`"
+            )));
+        }
+        None if require_type => return Err(missing("type")),
+        None => {}
     }
 
     let choice = answer.choice.as_deref().ok_or_else(|| missing("choice"))?;
@@ -505,13 +656,13 @@ fn decision(response: &Response, id: &str) -> Result<Decision, ProviderError> {
         .probabilities
         .as_ref()
         .ok_or_else(|| missing("probabilities"))?;
-    if probabilities.len() != OPTIONS.len() {
+    if probabilities.len() != CHOICE_OPTIONS.len() {
         return Err(invalid(format!(
             "answers.{id}.probabilities must list exactly Manual, TakeOurs, and TakeTheirs"
         )));
     }
-    let mut listed = Vec::with_capacity(OPTIONS.len());
-    for option in OPTIONS {
+    let mut listed = Vec::with_capacity(CHOICE_OPTIONS.len());
+    for option in CHOICE_OPTIONS {
         let probability = probabilities
             .get(option.as_str())
             .copied()
@@ -525,8 +676,7 @@ fn decision(response: &Response, id: &str) -> Result<Decision, ProviderError> {
     }
 
     let reason = format!(
-        "{} chose {action} (probabilities: {})",
-        response.model,
+        "{model_label} chose {action} (probabilities: {})",
         listed.join(", ")
     );
     Ok(Decision::new(action, confidence, reason))
@@ -649,8 +799,6 @@ mod tests {
 
     #[test]
     fn trims_largest_hoisted_signatures_before_rejecting_large_requests() {
-        use crate::state::SignatureState;
-
         let mut state = state();
         state.signatures = vec![
             SignatureState {
@@ -680,6 +828,77 @@ mod tests {
             encoded["state"]["signatures"],
             json!([{"item": "fn small", "signature": "fn small() -> u32"}])
         );
+    }
+
+    #[test]
+    fn trims_signatures_by_priority_keeping_changed_then_types_then_functions() {
+        let mut state = state();
+        let pad = "a".repeat(200);
+        state.signatures = vec![
+            SignatureState {
+                item: "fn helper".to_owned(),
+                signature: Some(format!("fn helper() {{ {pad} }}")),
+                base: None,
+                ours: None,
+                theirs: None,
+                chunks: vec![0],
+            },
+            SignatureState {
+                item: "struct Stable".to_owned(),
+                signature: Some(format!("struct Stable {{ /* {pad} */ }}")),
+                base: None,
+                ours: None,
+                theirs: None,
+                chunks: vec![0],
+            },
+            SignatureState {
+                item: "fn changed_fn".to_owned(),
+                signature: None,
+                base: Some(format!("fn changed_fn(a: u32) {{ /* {pad} */ }}")),
+                ours: Some(format!("fn changed_fn(a: i32) {{ /* {pad} */ }}")),
+                theirs: Some(format!("fn changed_fn(a: u32) {{ /* {pad} */ }}")),
+                chunks: vec![0],
+            },
+        ];
+
+        let full_len = serde_json::to_vec(&state).unwrap().len();
+        let only_changed = {
+            let mut s = state.clone();
+            s.signatures.retain(|sig| sig.item == "fn changed_fn");
+            serde_json::to_vec(&s).unwrap().len()
+        };
+        let changed_and_type = {
+            let mut s = state.clone();
+            s.signatures.retain(|sig| sig.item != "fn helper");
+            serde_json::to_vec(&s).unwrap().len()
+        };
+        assert!(changed_and_type < full_len);
+
+        // Allowing changed + type drops only `fn helper`.
+        let (encoded, trimmed) = trim_and_encode(&state, changed_and_type, |s| {
+            Ok(serde_json::to_vec(s).unwrap())
+        })
+        .unwrap();
+        assert!(trimmed);
+        let items: Vec<String> = serde_json::from_slice::<Value>(&encoded).unwrap()["signatures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["item"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(items, ["struct Stable", "fn changed_fn"]);
+
+        // Tighter limit keeps only the changed signature.
+        let (encoded, trimmed) =
+            trim_and_encode(&state, only_changed, |s| Ok(serde_json::to_vec(s).unwrap())).unwrap();
+        assert!(trimmed);
+        let items: Vec<String> = serde_json::from_slice::<Value>(&encoded).unwrap()["signatures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["item"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(items, ["fn changed_fn"]);
     }
 
     #[test]
@@ -735,6 +954,7 @@ mod tests {
                 response(&json!({"chunk_0": {"type": "noul", "noul": 0.9}})),
                 "answers.chunk_0.type is `noul`, expected `choice`",
             ),
+            (without("type"), "answers.chunk_0.type is missing"),
             (
                 with("choice", json!("TakeBoth")),
                 "answers.chunk_0.choice: unknown decision `TakeBoth` \
@@ -803,7 +1023,7 @@ mod tests {
         )
         .unwrap();
         let header = bearer_header("TYPESAFE_API_KEY", "ts-secret").unwrap();
-        assert!(header.is_sensitive());
+        assert!(header.value.is_sensitive());
         let client = SystemOneClient::new(
             endpoint,
             "jev-latest".to_owned(),
