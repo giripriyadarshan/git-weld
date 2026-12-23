@@ -1,0 +1,34 @@
+[book]
+title = "git-weld Documentation"
+authors = ["git-weld contributors"]
+description = "User guide, provider setup, CLI reference, and architecture documentation for git-weld, a model-agnostic semantic Git merge driver in Rust."
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "ayu"
+git-repository-url = "https://github.com/giripriyadarshan/git-weld"
+edit-url-template = "https://github.com/giripriyadarshan/git-weld/edit/main/docs/src/{path}"
+site-url = "/git-weld/"
+sidebar-header-nav = true
+no-section-label = false
+
+[output.html.fold]
+enable = true
+level = 1
+
+[output.html.search]
+enable = true
+limit-results = 30
+teaser-word-count = 30
+use-boolean-and = true
+boost-title = 2
+boost-hierarchy = 1
+boost-paragraph = 1
+expand = true
+heading-split-level = 3

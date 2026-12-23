@@ -1,4 +1,5 @@
 target/
 /.idea/
 .git-weld.log
+docs/book/
 
