@@ -1887,6 +1887,19 @@ fn workspace_release_metadata_and_docs_enforce_adr_0003_and_prose_standards() {
         "publish job must stay gated behind GitHub Release packaging (ADR-0003)"
     );
 
+    let docs_workflow =
+        fs::read_to_string(workspace_root.join(".github/workflows/docs.yml")).unwrap();
+    for expected in [
+        "mdbook build docs",
+        "actions/upload-pages-artifact",
+        "actions/deploy-pages",
+    ] {
+        assert!(
+            docs_workflow.contains(expected),
+            "docs workflow must reference {expected}"
+        );
+    }
+
     let contributing = fs::read_to_string(workspace_root.join("CONTRIBUTING.md")).unwrap();
     assert!(
         contributing.contains("cargo audit --deny warnings"),
@@ -1989,7 +2002,9 @@ fn workspace_release_metadata_and_docs_enforce_adr_0003_and_prose_standards() {
         workspace_root.join("GLOSSARY.md"),
         workspace_root.join("CHANGELOG.md"),
         workspace_root.join("cliff.toml"),
+        workspace_root.join("docs/book.toml"),
         workspace_root.join(".github/workflows/ci.yml"),
+        workspace_root.join(".github/workflows/docs.yml"),
         workspace_root.join(".github/workflows/release.yml"),
     ];
     for entry in fs::read_dir(workspace_root.join("docs/adr")).unwrap() {
@@ -1998,6 +2013,17 @@ fn workspace_release_metadata_and_docs_enforce_adr_0003_and_prose_standards() {
             prose_files.push(path);
         }
     }
+    fn collect_markdown(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_markdown(&path, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("md") {
+                out.push(path);
+            }
+        }
+    }
+    collect_markdown(&workspace_root.join("docs/src"), &mut prose_files);
     for path in prose_files {
         let content = fs::read_to_string(&path).unwrap();
         assert!(

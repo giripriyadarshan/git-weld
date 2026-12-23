@@ -151,9 +151,13 @@ Tests must not reach the network or need real credentials.
 
 ### 4. Document it
 
-Add a row to the Providers table in the README with the provider's
-settings and their defaults, and say what leaves the machine: with any
-remote provider, the code of every conflicting chunk is sent to it.
+Add a row to the Providers table in `README.md`, add a dedicated guide under
+`docs/src/providers/` (linked from `docs/src/SUMMARY.md`,
+`docs/src/providers/overview.md`, and
+`docs/src/reference/environment-variables.md`), and state what leaves the
+machine: with any remote provider, the code of every conflicting chunk and its
+hoisted signatures is sent to it. Verify the book builds cleanly with
+`mdbook build docs`.
 
 ## Releasing
 
