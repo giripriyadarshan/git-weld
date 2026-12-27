@@ -1334,3 +1334,61 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_confidence_rejects_non_unit_and_non_finite() {
+        let value: f64 = kani::any();
+        match Confidence::new(value) {
+            Ok(confidence) => {
+                assert!(value.is_finite());
+                assert!((0.0..=1.0).contains(&value));
+                assert!(confidence.value() == value);
+            }
+            Err(InvalidConfidence(rejected)) => {
+                assert!(!value.is_finite() || !(0.0..=1.0).contains(&value));
+                if value.is_nan() {
+                    assert!(rejected.is_nan());
+                } else {
+                    assert!(rejected == value);
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_manual_decision_never_auto_resolves() {
+        let raw: f64 = kani::any();
+        let Ok(confidence) = Confidence::new(raw) else {
+            return;
+        };
+        let decision = Decision::new(MergeAction::Manual, confidence, String::new());
+        let threshold: f64 = kani::any();
+        assert!(!decision.is_auto_resolvable());
+        assert!(!decision.is_auto_resolvable_with(threshold));
+    }
+
+    #[kani::proof]
+    fn prove_auto_resolve_enforces_strict_threshold() {
+        let action_index: usize = kani::any();
+        kani::assume(action_index < MergeAction::ALL.len());
+        let action = MergeAction::ALL[action_index];
+        let raw: f64 = kani::any();
+        let Ok(confidence) = Confidence::new(raw) else {
+            return;
+        };
+        let threshold: f64 = kani::any();
+        let decision = Decision::new(action, confidence, String::new());
+        let expected =
+            action != MergeAction::Manual && !threshold.is_nan() && confidence.value() > threshold;
+        assert_eq!(decision.is_auto_resolvable_with(threshold), expected);
+        assert!(!decision.is_auto_resolvable_with(confidence.value()));
+        assert_eq!(
+            decision.is_auto_resolvable(),
+            decision.is_auto_resolvable_with(AUTO_RESOLVE_THRESHOLD)
+        );
+    }
+}

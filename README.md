@@ -142,6 +142,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo audit --deny warnings
+cargo kani --workspace --output-format=terse -j
 mdbook build docs
 ```
 

@@ -1,6 +1,6 @@
 # Coding Standards
 
-These standards govern code changes, reviews, and documentation in `git-weld`. Read [`GLOSSARY.md`](GLOSSARY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), [`docs/adr/0001-same-file-signature-hoisting.md`](docs/adr/0001-same-file-signature-hoisting.md), [`docs/adr/0002-sqlite-decision-cache.md`](docs/adr/0002-sqlite-decision-cache.md), and [`docs/adr/0003-ci-gated-crates-io-publishing.md`](docs/adr/0003-ci-gated-crates-io-publishing.md) alongside this file.
+These standards govern code changes, reviews, and documentation in `git-weld`. Read [`GLOSSARY.md`](GLOSSARY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), [`docs/adr/0001-same-file-signature-hoisting.md`](docs/adr/0001-same-file-signature-hoisting.md), [`docs/adr/0002-sqlite-decision-cache.md`](docs/adr/0002-sqlite-decision-cache.md), [`docs/adr/0003-ci-gated-crates-io-publishing.md`](docs/adr/0003-ci-gated-crates-io-publishing.md), and [`docs/adr/0004-kani-formal-verification.md`](docs/adr/0004-kani-formal-verification.md) alongside this file.
 
 ## 1. Fail-Safe Manual Fallback Invariant
 
@@ -50,11 +50,12 @@ Use the exact terms defined in [`GLOSSARY.md`](GLOSSARY.md) in types, identifier
 ## 5. Prose and Documentation Style
 
 - **No em dashes or en dashes.** Never use the em dash (`U+2014`) or en dash (`U+2013`) in documentation, comments, commit messages, or diagnostics. Use colons, semicolons, parentheses, commas, or separate sentences instead.
-- **Required verification.** Every change must pass all four checks in [`CONTRIBUTING.md`](CONTRIBUTING.md):
+- **Required verification.** Every change must pass all checks in [`CONTRIBUTING.md`](CONTRIBUTING.md), and changes touching formally verified kernels ([ADR-0004](docs/adr/0004-kani-formal-verification.md)) must keep their colocated `#[cfg(kani)] mod verification` proofs passing:
   - `cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets --locked -- -D warnings`
   - `cargo test --workspace --locked`
   - `cargo audit --deny warnings`
+  - `cargo kani --workspace --output-format=terse -j`
 
 ## 6. Release and Changelog Discipline ([ADR-0003](docs/adr/0003-ci-gated-crates-io-publishing.md))
 

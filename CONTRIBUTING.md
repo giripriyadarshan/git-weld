@@ -2,14 +2,21 @@
 
 ## Checks
 
-CI runs these four commands, and every change should pass them locally:
+CI runs these checks, and every change should pass them locally:
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo audit --deny warnings
+cargo kani --workspace --output-format=terse -j
 ```
+
+Pure-Rust fail-safe kernels carry colocated `#[cfg(kani)] mod verification`
+bounded model-checking harnesses (see
+[ADR-0004](docs/adr/0004-kani-formal-verification.md)). Install Kani with
+`cargo install --locked kani-verifier && cargo kani setup` when changing a
+verified kernel or adding a new invariant proof.
 
 The tests need Git, because some of them run real `git merge` commands in
 disposable repositories and compare the line merge with `git merge-file`.

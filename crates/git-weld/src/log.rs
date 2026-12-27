@@ -149,13 +149,20 @@ fn timestamp(time: SystemTime) -> String {
     let seconds = time
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
-    let (days, second) = (seconds / 86_400, seconds % 86_400);
+    let (year, month, day, hour, minute, second) = timestamp_parts(seconds);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn timestamp_parts(seconds: u64) -> (u64, u64, u64, u64, u64, u64) {
+    let (days, second_of_day) = (seconds / 86_400, seconds % 86_400);
     let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        second / 3600,
-        second % 3600 / 60,
-        second % 60
+    (
+        year,
+        month,
+        day,
+        second_of_day / 3600,
+        second_of_day % 3600 / 60,
+        second_of_day % 60,
     )
 }
 
@@ -338,5 +345,47 @@ mod tests {
         let rotate_error = append_with_rotation(&link, &[rec], Some(single_len)).unwrap_err();
         assert_eq!(rotate_error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(fs::read_to_string(&target).unwrap(), "unchanged\n");
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    fn is_leap_year(year: u64) -> bool {
+        (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+    }
+
+    fn days_in_month(year: u64, month: u64) -> u64 {
+        match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if is_leap_year(year) => 29,
+            2 => 28,
+            _ => unreachable!(),
+        }
+    }
+
+    #[kani::proof]
+    fn prove_civil_from_days_valid_and_monotonic_over_gregorian_cycles() {
+        let days: u64 = kani::any();
+        kani::assume(days < 146_097 * 2);
+        let (year, month, day) = civil_from_days(days);
+        assert!(year >= 1970);
+        assert!((1..=12).contains(&month));
+        assert!(day >= 1 && day <= days_in_month(year, month));
+        assert!((year, month, day) < civil_from_days(days + 1));
+    }
+
+    #[kani::proof]
+    fn prove_timestamp_parts_bounds_for_all_u64() {
+        let seconds: u64 = kani::any();
+        let (year, month, day, hour, minute, second) = timestamp_parts(seconds);
+        assert!(year >= 1970);
+        assert!((1..=12).contains(&month));
+        assert!((1..=31).contains(&day));
+        assert!(hour < 24);
+        assert!(minute < 60);
+        assert!(second < 60);
     }
 }

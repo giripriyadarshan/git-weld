@@ -220,10 +220,18 @@ pub fn parse_timeout(value: &str) -> Result<Duration, String> {
         .trim()
         .parse()
         .map_err(|_| format!("`{value}` is not a number of seconds"))?;
+    validate_timeout_seconds(seconds).map_err(str::to_owned)
+}
+
+fn validate_timeout_seconds(seconds: f64) -> Result<Duration, &'static str> {
     if !(seconds > 0.0 && seconds <= 3600.0) {
-        return Err("the timeout must be more than 0 and at most 3600 seconds".to_owned());
+        return Err("the timeout must be more than 0 and at most 3600 seconds");
     }
-    Ok(Duration::from_secs_f64(seconds))
+    let duration = Duration::from_secs_f64(seconds);
+    if duration.is_zero() {
+        return Err("the timeout must be more than 0 and at most 3600 seconds");
+    }
+    Ok(duration)
 }
 
 pub fn parse_threshold(value: &str) -> Result<f64, String> {
@@ -231,8 +239,12 @@ pub fn parse_threshold(value: &str) -> Result<f64, String> {
         .trim()
         .parse()
         .map_err(|_| format!("`{value}` is not a valid threshold"))?;
+    validate_threshold_value(threshold).map_err(str::to_owned)
+}
+
+fn validate_threshold_value(threshold: f64) -> Result<f64, &'static str> {
     if !(threshold > 0.0 && threshold <= 1.0) {
-        return Err("the threshold must be more than 0 and at most 1".to_owned());
+        return Err("the threshold must be more than 0 and at most 1");
     }
     Ok(threshold)
 }
@@ -604,4 +616,47 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<()> {
         bail!("git {} failed: {}", args.join(" "), stderr.trim());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_timeout_rejects_zero_subnanosecond_and_non_finite_values() {
+        assert!(parse_timeout("1e-12").is_err());
+        assert!(parse_timeout("0").is_err());
+        assert!(parse_timeout("NaN").is_err());
+        assert_eq!(parse_timeout("0.001"), Ok(Duration::from_millis(1)));
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_timeout_and_threshold_validation_never_panics() {
+        let value: f64 = kani::any();
+        match validate_timeout_seconds(value) {
+            Ok(duration) => {
+                assert!(value.is_finite() && value > 0.0 && value <= 3600.0);
+                assert!(!duration.is_zero() && duration <= Duration::from_secs(3600));
+            }
+            Err(_) => {
+                assert!(
+                    !(value > 0.0 && value <= 3600.0) || Duration::from_secs_f64(value).is_zero()
+                );
+            }
+        }
+        match validate_threshold_value(value) {
+            Ok(threshold) => {
+                assert!(value.is_finite() && value > 0.0 && value <= 1.0);
+                assert!(threshold == value);
+            }
+            Err(_) => {
+                assert!(!(value > 0.0 && value <= 1.0));
+            }
+        }
+    }
 }

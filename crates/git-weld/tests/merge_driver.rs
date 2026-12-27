@@ -1863,6 +1863,10 @@ fn workspace_release_metadata_and_docs_enforce_adr_0003_and_prose_standards() {
         ci_workflow.contains("cargo audit --deny warnings"),
         "ci workflow must audit dependencies with cargo-audit"
     );
+    assert!(
+        ci_workflow.contains("model-checking/kani-github-action"),
+        "ci workflow must run Kani formal verification"
+    );
 
     let release_workflow =
         fs::read_to_string(workspace_root.join(".github/workflows/release.yml")).unwrap();
