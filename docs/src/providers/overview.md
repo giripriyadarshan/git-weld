@@ -7,8 +7,8 @@
 | Provider | Protocol / Endpoint | Request Limit | Confidence | Data Locality | Cache Key Pattern | Required Settings |
 |----------|---------------------|---------------|------------|---------------|-------------------|-------------------|
 | `manual` | Built-in no-op | None | N/A | Local (no calls) | Not cached | None |
-| `gemini` | `POST /v1beta/decisions` | `512 KiB`, max 1,000 chunks | Calibrated | Remote (Google) | `gemini:<model>:gemini-choice-v1` | `GEMINI_API_KEY` |
-| `clef` | `POST /client/v4/accounts/<id>/ai/run/<model>` | `128 KiB` | Calibrated | Remote (Cloudflare) | `clef:<model>:clef-choice-v1` | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` |
+| `gemini` | `POST /v1beta/decisions` | `512 KiB`, max 1,000 chunks | Calibrated | Remote (Google) | `gemini:<model>:gemini-choice-v2` | `GEMINI_API_KEY` |
+| `clef` | `POST /client/v4/accounts/<id>/ai/run/<model>` | `128 KiB`, max 64 chunks | Calibrated | Remote (Cloudflare) | `clef:<model>:clef-choice-v1` | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` |
 | `jev` | `POST /v1/systemone` (`SystemOneClient`) | `128 KiB` | Calibrated | Remote (TypeSafe AI) | `jev:<model>:systemone-choice-v1` | `TYPESAFE_API_KEY` |
 | `ollama` | `POST /v1/systemone` (`SystemOneClient`) | `128 KiB` | Calibrated (model-dependent) | Local (loopback) or self-hosted remote | `ollama:<model>:systemone-choice-v1` | `OLLAMA_MODEL` |
 | `openai` | `POST /v1/chat/completions` (strict JSON Schema) | `256 KiB` | Self-assessed | Remote or loopback compatible server | `openai:<model>:openai-schema-v1` | `OPENAI_API_KEY` (remote only) |
