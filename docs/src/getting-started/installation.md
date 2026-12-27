@@ -76,7 +76,7 @@ cargo binstall --git https://github.com/giripriyadarshan/git-weld git-weld
 
 ## Option 5: Linux Repositories (APT, RPM, and Arch Linux)
 
-Stable releases publish signed packages to the shared `giripriyadarshan/apt-repo`, `giripriyadarshan/rpm-repo`, and `giripriyadarshan/arch-repo` repositories (GPG signing key fingerprint `CED6C117CF32AC79EDBDF3193A34B258F6DA2BBB`). Every `v*` release (including prereleases) also attaches `.deb`, `.rpm`, and `.pkg.tar.zst` files directly on the [GitHub Releases page](https://github.com/giripriyadarshan/git-weld/releases).
+Stable releases publish signed packages to the shared `giripriyadarshan/apt-repo`, `giripriyadarshan/rpm-repo`, and `giripriyadarshan/arch-repo` repositories (GPG signing key fingerprint `C0CD62BDFA1D478E12A9AE41EFC45376F3331ABD`). Every `v*` release (including prereleases) also attaches `.deb`, `.rpm`, and `.pkg.tar.zst` files directly on the [GitHub Releases page](https://github.com/giripriyadarshan/git-weld/releases).
 
 ### Debian / Ubuntu (APT)
 
@@ -110,7 +110,7 @@ Add the signed Pacman repository (or reuse an existing `[grafr]` entry pointing 
 
 ```sh
 curl -fsSL https://giripriyadarshan.github.io/arch-repo/public.gpg | sudo pacman-key --add -
-sudo pacman-key --lsign-key CED6C117CF32AC79EDBDF3193A34B258F6DA2BBB
+sudo pacman-key --lsign-key C0CD62BDFA1D478E12A9AE41EFC45376F3331ABD
 ```
 
 Add to `/etc/pacman.conf`:
