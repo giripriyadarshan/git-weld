@@ -15,6 +15,7 @@
 - [Confidence Threshold and Dry-Run Mode](guide/threshold-and-dry-run.md)
 - [Decision Cache](guide/decision-cache.md)
 - [Decision Log and Editor Integration](guide/decision-log.md)
+- [GitHub Actions](guide/github-actions.md)
 - [Benchmarking with eval](guide/eval.md)
 - [Troubleshooting and Diagnostics](guide/troubleshooting.md)
 

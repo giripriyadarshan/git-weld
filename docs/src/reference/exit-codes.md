@@ -16,6 +16,7 @@
 | `git-weld doctor` | Zero `[fail]` checks (`[warn]` allowed). | One or more `[fail]` checks (missing Git, bad cache, bad provider config, or failed `--live` probe). | Invalid CLI arguments. |
 | `git-weld cache` | Command succeeded. | Not used. | Outside a Git repo, cannot open/read/modify cache, or invalid CLI arguments. |
 | `git-weld eval` | Evaluation report produced. | Not used. | Invalid threshold, unknown/unconfigured provider, Git `rev-list` failure, or invalid CLI arguments. |
+| `git-weld report` | Report emitted (including empty log when `--allow-missing` is set). | Not used. | Missing log without `--allow-missing`, malformed JSONL, invalid `--since` timestamp, or invalid CLI arguments. |
 
 ## Diagnostic Message Categories (stderr)
 

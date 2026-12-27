@@ -1,0 +1,169 @@
+name: git-weld PR Conflict Analysis
+description: Detect conflicting pull requests, run syntax-verified git-weld merges in an isolated detached worktree, and post sticky reports or optional helper sub-PRs.
+inputs:
+  mode:
+    description: "Delivery mode: 'comment' (default, zero branch writes) or 'pr' (open helper sub-PR git-weld/pr-<N> when 100% resolved on same-repo PRs)."
+    required: false
+    default: comment
+  provider:
+    description: "git-weld decision provider (manual, gemini, clef, jev, ollama, openai, or mock)."
+    required: false
+    default: manual
+  threshold:
+    description: "Strict confidence threshold in (0, 1] required to auto-resolve a chunk."
+    required: false
+    default: "0.95"
+  timeout:
+    description: "Per-file provider timeout in seconds."
+    required: false
+    default: "10"
+  extensions:
+    description: "Comma-separated extensions registered via fallback core.attributesFile."
+    required: false
+    default: rs,py,go,js,jsx,mjs,cjs,ts,tsx,mts,cts
+  no-cache:
+    description: "Bypass the SQLite decision cache."
+    required: false
+    default: "false"
+  token:
+    description: "GitHub token used to query PRs, post sticky comments, and open optional helper sub-PRs."
+    required: false
+    default: ${{ github.token }}
+  pull-request:
+    description: "Explicit pull request number to analyze."
+    required: false
+    default: ""
+  base-branch:
+    description: "Target base branch for push scans (defaults to GITHUB_REF_NAME)."
+    required: false
+    default: ""
+  label:
+    description: "Optional label filter limiting push scans to PRs carrying this label."
+    required: false
+    default: ""
+  include-drafts:
+    description: "Include draft pull requests during push scans."
+    required: false
+    default: "false"
+  max-scan-prs:
+    description: "Maximum candidate PRs scanned locally with git merge-tree per push run."
+    required: false
+    default: "30"
+  max-prs:
+    description: "Maximum conflicted PRs evaluated by the provider per run."
+    required: false
+    default: "10"
+  allow-forks:
+    description: "Allow running on pull requests from forked repositories."
+    required: false
+    default: "false"
+  command:
+    description: "Standalone ChatOps command matched on issue_comment events."
+    required: false
+    default: /weld
+  allowed-associations:
+    description: "Comma-separated author_association values permitted to invoke the ChatOps command."
+    required: false
+    default: OWNER,MEMBER,COLLABORATOR
+  comment:
+    description: "Create or update a sticky PR comment with the merge analysis."
+    required: false
+    default: "true"
+  include-diff:
+    description: "Embed a bounded collapsible diff preview for resolved chunks in comment mode."
+    required: false
+    default: "true"
+  fail-on-unresolved:
+    description: "Exit non-zero if any evaluated conflicted PR still requires manual resolution."
+    required: false
+    default: "false"
+  version:
+    description: "git-weld release version or tag (defaults to full semver GITHUB_ACTION_REF, or latest)."
+    required: false
+    default: ""
+  repository:
+    description: "GitHub repository in owner/name format providing git-weld releases."
+    required: false
+    default: giripriyadarshan/git-weld
+  target:
+    description: "Optional Rust target triple override for release downloads."
+    required: false
+    default: ""
+  verify-attestation:
+    description: "Verify SLSA build provenance with gh attestation verify after SHA-256 verification."
+    required: false
+    default: "false"
+  binary-path:
+    description: "Optional path to a pre-existing git-weld binary (skips download)."
+    required: false
+    default: ""
+outputs:
+  checked-prs:
+    description: Number of pull requests inspected with git merge-tree.
+    value: ${{ steps.analyze.outputs.checked-prs }}
+  conflicted-prs:
+    description: Number of pull requests with merge conflicts.
+    value: ${{ steps.analyze.outputs.conflicted-prs }}
+  resolvable-prs:
+    description: Number of conflicted pull requests cleanly resolved by git-weld.
+    value: ${{ steps.analyze.outputs.resolvable-prs }}
+  manual-prs:
+    description: Number of conflicted pull requests still requiring manual resolution.
+    value: ${{ steps.analyze.outputs.manual-prs }}
+  helper-prs:
+    description: Number of helper sub-PRs created or updated in pr mode.
+    value: ${{ steps.analyze.outputs.helper-prs }}
+  patches-dir:
+    description: Directory containing exported per-PR .patch files for resolved chunks.
+    value: ${{ steps.analyze.outputs.patches-dir }}
+  results-json:
+    description: JSON array describing per-PR analysis results.
+    value: ${{ steps.analyze.outputs.results-json }}
+runs:
+  using: composite
+  steps:
+    - name: Setup git-weld
+      id: setup
+      shell: bash
+      env:
+        ACTION_ROOT: ${{ github.action_path }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_REPOSITORY: ${{ inputs.repository }}
+        INPUT_INSTALL_DIR: ${{ runner.temp }}/git-weld-bin
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_VERIFY_ATTESTATION: ${{ inputs.verify-attestation }}
+        INPUT_BINARY_PATH: ${{ inputs.binary-path }}
+      run: |
+        set -euo pipefail
+        py_bin="$(command -v python3 || command -v python)"
+        "$py_bin" "$ACTION_ROOT/scripts/github-action/setup.py"
+
+    - name: Analyze pull request merge conflicts
+      id: analyze
+      shell: bash
+      env:
+        ACTION_ROOT: ${{ github.action_path }}
+        INSTALL_DIR: ${{ runner.temp }}/git-weld-bin
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_PROVIDER: ${{ inputs.provider }}
+        INPUT_THRESHOLD: ${{ inputs.threshold }}
+        INPUT_TIMEOUT: ${{ inputs.timeout }}
+        INPUT_EXTENSIONS: ${{ inputs.extensions }}
+        INPUT_NO_CACHE: ${{ inputs.no-cache }}
+        INPUT_TOKEN: ${{ inputs.token }}
+        INPUT_PULL_REQUEST: ${{ inputs.pull-request }}
+        INPUT_BASE_BRANCH: ${{ inputs.base-branch }}
+        INPUT_LABEL: ${{ inputs.label }}
+        INPUT_INCLUDE_DRAFTS: ${{ inputs.include-drafts }}
+        INPUT_MAX_SCAN_PRS: ${{ inputs.max-scan-prs }}
+        INPUT_MAX_PRS: ${{ inputs.max-prs }}
+        INPUT_ALLOW_FORKS: ${{ inputs.allow-forks }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_ALLOWED_ASSOCIATIONS: ${{ inputs.allowed-associations }}
+        INPUT_COMMENT: ${{ inputs.comment }}
+        INPUT_INCLUDE_DIFF: ${{ inputs.include-diff }}
+        INPUT_FAIL_ON_UNRESOLVED: ${{ inputs.fail-on-unresolved }}
+      run: |
+        set -euo pipefail
+        py_bin="$(command -v python3 || command -v python)"
+        "$py_bin" "$ACTION_ROOT/scripts/github-action/analyze_pr_conflicts.py"

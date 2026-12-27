@@ -2017,7 +2017,24 @@ fn workspace_release_metadata_and_docs_enforce_adr_0003_and_prose_standards() {
         workspace_root.join(".github/workflows/ci.yml"),
         workspace_root.join(".github/workflows/docs.yml"),
         workspace_root.join(".github/workflows/release.yml"),
+        workspace_root.join("action.yml"),
+        workspace_root.join("actions/setup/action.yml"),
     ];
+    for entry in fs::read_dir(workspace_root.join("examples/github-workflows")).unwrap() {
+        let path = entry.unwrap().path();
+        if matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("yml" | "yaml")
+        ) {
+            prose_files.push(path);
+        }
+    }
+    for entry in fs::read_dir(workspace_root.join("scripts/github-action")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("py") {
+            prose_files.push(path);
+        }
+    }
     for entry in fs::read_dir(workspace_root.join("docs/adr")).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().and_then(|ext| ext.to_str()) == Some("md") {
@@ -2737,4 +2754,177 @@ fn eval_subcommand_replays_merge_commits_and_reports_metrics() {
         table.contains("TakeOurs=1, TakeTheirs=1, Manual=1"),
         "{table}"
     );
+}
+
+#[test]
+fn report_subcommand_summarizes_git_merge_log_and_unmerged_files() {
+    let directory = tempdir().unwrap();
+    let repo = directory.path();
+    git_success(
+        repo,
+        &["init", "--quiet", "--initial-branch=main", "--template="],
+    );
+    git_success(repo, &["config", "user.name", "git-weld tests"]);
+    git_success(repo, &["config", "user.email", "git-weld@example.invalid"]);
+    git_success(repo, &["config", "commit.gpgsign", "false"]);
+    git_success(repo, &["config", "core.autocrlf", "false"]);
+    git_success(
+        repo,
+        &[
+            "config",
+            "merge.git-weld.name",
+            "git-weld Semantic Merge Driver",
+        ],
+    );
+    git_success(repo, &["config", "merge.git-weld.recursive", "binary"]);
+    let binary = env!("CARGO_BIN_EXE_git-weld").replace('\'', "'\\''");
+    git_success(
+        repo,
+        &[
+            "config",
+            "merge.git-weld.driver",
+            &format!("'{binary}' -o %O -a %A -b %B -p %P -l %L"),
+        ],
+    );
+    fs::write(repo.join(".gitattributes"), "*.rs merge=git-weld\n").unwrap();
+    fs::write(repo.join("resolved.rs"), "fn alpha() -> u32 {\n    1\n}\n").unwrap();
+    fs::write(
+        repo.join("combined.rs"),
+        "fn shared() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n}\n",
+    )
+    .unwrap();
+    fs::write(repo.join("manual.rs"), "fn beta() -> u32 {\n    1\n}\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 1\n").unwrap();
+    git_success(repo, &["add", "."]);
+    git_success(repo, &["commit", "--quiet", "-m", "base"]);
+
+    // Branch 1: resolved.rs conflicts, combined.rs has non-overlapping edits, Cargo.lock conflicts.
+    git_success(repo, &["checkout", "--quiet", "-b", "branch-one"]);
+    fs::write(repo.join("resolved.rs"), "fn alpha() -> u32 {\n    2\n}\n").unwrap();
+    fs::write(
+        repo.join("combined.rs"),
+        "fn shared() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 40;\n}\n",
+    )
+    .unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 2\n").unwrap();
+    git_success(repo, &["commit", "--quiet", "-am", "theirs one"]);
+
+    // Branch 2: manual.rs conflicts.
+    git_success(repo, &["checkout", "--quiet", "-b", "branch-two", "main"]);
+    fs::write(repo.join("manual.rs"), "fn beta() -> u32 {\n    2\n}\n").unwrap();
+    git_success(repo, &["commit", "--quiet", "-am", "theirs two"]);
+
+    git_success(repo, &["checkout", "--quiet", "main"]);
+    fs::write(repo.join("resolved.rs"), "fn alpha() -> u32 {\n    3\n}\n").unwrap();
+    fs::write(
+        repo.join("combined.rs"),
+        "fn shared() {\n    let a = 10;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n}\n",
+    )
+    .unwrap();
+    fs::write(repo.join("manual.rs"), "fn beta() -> u32 {\n    3\n}\n").unwrap();
+    fs::write(repo.join("Cargo.lock"), "version = 3\n").unwrap();
+    git_success(repo, &["commit", "--quiet", "-am", "ours"]);
+
+    let run_report = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_git-weld"));
+        for setting in SETTINGS {
+            cmd.env_remove(setting);
+        }
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", repo.join("no-global-gitconfig"))
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Missing log fails with exit code 2 unless --allow-missing is passed.
+    let missing = run_report(&["report"]);
+    assert_eq!(missing.status.code(), Some(2));
+    let allowed = run_report(&["report", "--allow-missing", "--format", "json"]);
+    assert!(allowed.status.success(), "{allowed:?}");
+    let allowed_json: Value = serde_json::from_slice(&allowed.stdout).unwrap();
+    assert_eq!(allowed_json["total_chunks"], 0);
+    assert_eq!(allowed_json["all_resolved"], true);
+
+    // Run branch-one merge with mock TakeOurs 0.99.
+    let merge_one = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", repo.join("no-global-gitconfig"))
+        .env("WELD_PROVIDER", "mock")
+        .env(
+            "WELD_MOCK_DECISION",
+            decision("TakeOurs", 0.99, "keep ours"),
+        )
+        .current_dir(repo)
+        .args(["merge", "--no-commit", "--no-ff", "branch-one"])
+        .output()
+        .unwrap();
+    assert_eq!(merge_one.status.code(), Some(1));
+
+    let json_out = run_report(&["report", "--format", "json"]);
+    assert!(json_out.status.success(), "{json_out:?}");
+    let report: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(report["total_chunks"], 1);
+    assert_eq!(report["resolved_chunks"], 1);
+    assert_eq!(report["unresolved_chunks"], 0);
+    assert_eq!(report["combined_items_count"], 1);
+    assert_eq!(report["all_resolved"], false);
+    assert_eq!(report["unmerged_files"], json!(["Cargo.lock"]));
+    assert_eq!(report["unlogged_unmerged_files"], json!(["Cargo.lock"]));
+
+    let no_git_out = run_report(&["report", "--no-git", "--format", "json"]);
+    assert!(no_git_out.status.success(), "{no_git_out:?}");
+    let no_git_report: Value = serde_json::from_slice(&no_git_out.stdout).unwrap();
+    assert_eq!(no_git_report["unmerged_files"], json!([]));
+    assert_eq!(no_git_report["all_resolved"], true);
+
+    let md_out = run_report(&["report", "--format", "markdown"]);
+    assert!(md_out.status.success(), "{md_out:?}");
+    let md = String::from_utf8(md_out.stdout).unwrap();
+    assert!(md.contains("### Chunk Decisions"), "{md}");
+    assert!(md.contains("### Other Unmerged Files"), "{md}");
+    assert!(md.contains("`Cargo.lock`"), "{md}");
+    assert!(md.contains("### Non-Overlapping Combined Items"), "{md}");
+
+    // Abort and run branch-two merge with Manual decision; both merges remain in log.
+    git_success(repo, &["merge", "--abort"]);
+    let merge_two = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", repo.join("no-global-gitconfig"))
+        .env("WELD_PROVIDER", "mock")
+        .env("WELD_MOCK_DECISION", decision("Manual", 0.6, "needs human"))
+        .current_dir(repo)
+        .args(["merge", "--no-commit", "--no-ff", "branch-two"])
+        .output()
+        .unwrap();
+    assert_eq!(merge_two.status.code(), Some(1));
+
+    let full_out = run_report(&["report", "--format", "json"]);
+    assert!(full_out.status.success(), "{full_out:?}");
+    let full: Value = serde_json::from_slice(&full_out.stdout).unwrap();
+    assert_eq!(full["total_chunks"], 2);
+    assert_eq!(full["resolved_chunks"], 1);
+    assert_eq!(full["unresolved_chunks"], 1);
+    assert_eq!(full["unmerged_files"], json!(["manual.rs"]));
+    assert_eq!(full["unlogged_unmerged_files"], json!([]));
+
+    // `--since` after all recorded timestamps filters out historical entries.
+    let future_out = run_report(&[
+        "report",
+        "--since",
+        "2099-01-01T00:00:00Z",
+        "--no-git",
+        "--format",
+        "json",
+    ]);
+    assert!(future_out.status.success(), "{future_out:?}");
+    let future: Value = serde_json::from_slice(&future_out.stdout).unwrap();
+    assert_eq!(future["total_chunks"], 0);
+    assert_eq!(future["combined_items_count"], 0);
+
+    // Corrupt log returns exit code 2.
+    fs::write(repo.join(".git-weld.log"), "{broken json\n").unwrap();
+    let corrupt = run_report(&["report"]);
+    assert_eq!(corrupt.status.code(), Some(2));
 }

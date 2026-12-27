@@ -18,6 +18,7 @@ pub mod eval;
 mod log;
 pub mod merge;
 pub mod provider;
+pub mod report;
 pub mod semantic;
 pub mod state {
     pub use crate::semantic::{ChunkState, SemanticState, SignatureState, VersionState};
@@ -223,7 +224,7 @@ pub fn run_driver(
     })
 }
 
-fn resolve_log_path(work_dir: &Path, custom: Option<&Path>) -> PathBuf {
+pub(crate) fn resolve_log_path(work_dir: &Path, custom: Option<&Path>) -> PathBuf {
     match custom {
         Some(path) if path.is_absolute() => path.to_path_buf(),
         Some(path) => work_dir.join(path),

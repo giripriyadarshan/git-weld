@@ -15,13 +15,18 @@
 
 .PARAMETER Repo
   GitHub repository in owner/name format. Defaults to giripriyadarshan/git-weld.
+
+.PARAMETER VerifyAttestation
+  Verify SLSA build provenance using the GitHub CLI (`gh attestation verify`)
+  after SHA-256 verification. Can also be enabled via GIT_WELD_VERIFY_ATTESTATION.
 #>
 [CmdletBinding()]
 param(
   [string]$Version = $env:GIT_WELD_VERSION,
   [string]$InstallDir = $env:GIT_WELD_INSTALL_DIR,
   [string]$Target = $env:GIT_WELD_TARGET,
-  [string]$Repo = $(if ($env:GIT_WELD_REPO) { $env:GIT_WELD_REPO } else { "giripriyadarshan/git-weld" })
+  [string]$Repo = $(if ($env:GIT_WELD_REPO) { $env:GIT_WELD_REPO } else { "giripriyadarshan/git-weld" }),
+  [switch]$VerifyAttestation
 )
 
 Set-StrictMode -Version Latest
@@ -34,6 +39,27 @@ function Test-SafeToken {
   )
   if ([string]::IsNullOrWhiteSpace($Value) -or $Value -notmatch '^[A-Za-z0-9._+-]+$' -or $Value -like '*..*') {
     throw "Invalid $Name value: $Value"
+  }
+}
+
+function ConvertTo-BoolFlag {
+  param(
+    [Parameter(Mandatory = $true)][string]$Name,
+    [AllowNull()][string]$Value
+  )
+  if ([string]::IsNullOrWhiteSpace($Value)) {
+    return $false
+  }
+  switch ($Value.Trim().ToLowerInvariant()) {
+    "0" { return $false }
+    "false" { return $false }
+    "no" { return $false }
+    "off" { return $false }
+    "1" { return $true }
+    "true" { return $true }
+    "yes" { return $true }
+    "on" { return $true }
+    default { throw "Invalid boolean value for ${Name}: $Value" }
   }
 }
 
@@ -100,6 +126,8 @@ if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' -or $Repo -like '*..*') 
   throw "Invalid repository (expected owner/name): $Repo"
 }
 
+$shouldVerifyAttestation = $VerifyAttestation.IsPresent -or (ConvertTo-BoolFlag -Name "GIT_WELD_VERIFY_ATTESTATION" -Value $env:GIT_WELD_VERIFY_ATTESTATION)
+
 if (-not $InstallDir) {
   if ($env:LOCALAPPDATA) {
     $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\git-weld\bin"
@@ -156,6 +184,17 @@ try {
   $actualSha = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
   if ($actualSha -ne $expectedSha) {
     throw "SHA-256 verification failed for $archiveName (expected $expectedSha, got $actualSha)"
+  }
+
+  if ($shouldVerifyAttestation) {
+    if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+      throw "Required command not found for attestation verification: gh"
+    }
+    Write-Host "Verifying SLSA build provenance for $archiveName..."
+    & gh attestation verify $archivePath --repo $Repo
+    if ($LASTEXITCODE -ne 0) {
+      throw "SLSA build provenance verification failed for $archiveName"
+    }
   }
 
   Expand-Archive -LiteralPath $archivePath -DestinationPath $extractDir -Force

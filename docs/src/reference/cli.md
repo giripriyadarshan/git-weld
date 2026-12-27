@@ -1,6 +1,6 @@
 # CLI Reference
 
-`git-weld` has two modes: **merge driver mode** (when invoked with `-o`, `-a`, `-b`, and `-p`) and **subcommands** (`init`, `doctor`, `cache`, and `eval`). Driver flags conflict with subcommands (`args_conflicts_with_subcommands = true`) and cannot be combined in one invocation.
+`git-weld` has two modes: **merge driver mode** (when invoked with `-o`, `-a`, `-b`, and `-p`) and **subcommands** (`init`, `doctor`, `cache`, `eval`, and `report`). Driver flags conflict with subcommands (`args_conflicts_with_subcommands = true`) and cannot be combined in one invocation.
 
 ## Merge Driver Mode
 
@@ -91,3 +91,20 @@ git-weld eval [OPTIONS]
 | `--timeout <SECONDS>` | `WELD_TIMEOUT` | `10` | Per-file evaluation timeout (`(0, 3600]`). |
 | `--no-cache` | `WELD_NO_CACHE` | `false` | Bypass the decision cache. |
 | `--json` | | `false` | Emit JSON (`EvalReport`) instead of a summary table. |
+
+## `git-weld report`
+
+Parses `.git-weld.log` (deduplicating the newest record per `(file, chunk)` and `(file, item)`), optionally inspects Git for currently unmerged files, and emits sanitized GitHub-flavored Markdown or JSON (`MergeReport`).
+
+```text
+git-weld report [OPTIONS]
+```
+
+| Flag | Env Var | Default | Description |
+|------|---------|---------|-------------|
+| `--repo <PATH>` | | `.` | Git repository containing the decision log and unmerged index state. |
+| `--log-path <PATH>` | `WELD_LOG_PATH` | `.git-weld.log` | Override decision log path (relative to `--repo` or absolute). |
+| `--since <RFC3339>` | | Unset | Include only records at or after this UTC RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`). |
+| `--format <FORMAT>` | | `markdown` | Output format: `markdown` or `json`. |
+| `--allow-missing` | | `false` | Treat a missing decision log as empty instead of exiting with code `2`. |
+| `--no-git` | | `false` | Skip inspecting Git for currently unmerged files. |

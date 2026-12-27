@@ -79,3 +79,17 @@ List non-overlapping diverged items that deserve a quick manual sanity check:
 ```sh
 jq -c 'select(.kind == "combined") | {file, item, divergence, lines}' .git-weld.log
 ```
+
+## Summarizing with `git-weld report`
+
+For a built-in deduplicated summary (with automatic Git unmerged-file detection and Markdown escaping suitable for pull request comments), run `git-weld report`:
+
+```sh
+# Markdown summary scoped to records at or after a UTC RFC 3339 timestamp
+git-weld report --since 2026-12-27T00:00:00Z
+
+# Machine-readable JSON summary (treating a missing log as empty)
+git-weld report --allow-missing --format json
+```
+
+See [GitHub Actions](github-actions.md) for automated PR conflict analysis using `git-weld report`.

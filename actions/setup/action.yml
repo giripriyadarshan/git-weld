@@ -1,0 +1,52 @@
+name: Setup git-weld
+description: Install the git-weld semantic Git merge driver binary with SHA-256 verification and optional SLSA attestation checks.
+inputs:
+  version:
+    description: Release version or tag to install (for example 0.1.0 or v0.1.0-rc.5). Defaults to full semver GITHUB_ACTION_REF, or latest.
+    required: false
+    default: ""
+  repository:
+    description: GitHub repository in owner/name format providing releases.
+    required: false
+    default: giripriyadarshan/git-weld
+  install-dir:
+    description: Directory where the git-weld binary is installed and added to PATH.
+    required: false
+    default: ""
+  target:
+    description: Optional Rust target triple override (for example x86_64-unknown-linux-gnu).
+    required: false
+    default: ""
+  verify-attestation:
+    description: Verify SLSA build provenance with gh attestation verify after SHA-256 verification.
+    required: false
+    default: "false"
+  binary-path:
+    description: Optional path to a pre-existing git-weld binary (skips download for offline or air-gapped runners).
+    required: false
+    default: ""
+outputs:
+  version:
+    description: Installed git-weld version reported by --version.
+    value: ${{ steps.setup.outputs.version }}
+  binary:
+    description: Absolute path to the installed git-weld binary.
+    value: ${{ steps.setup.outputs.binary }}
+runs:
+  using: composite
+  steps:
+    - name: Install git-weld
+      id: setup
+      shell: bash
+      env:
+        ACTION_ROOT: ${{ github.action_path }}/../..
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_REPOSITORY: ${{ inputs.repository }}
+        INPUT_INSTALL_DIR: ${{ inputs.install-dir }}
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_VERIFY_ATTESTATION: ${{ inputs.verify-attestation }}
+        INPUT_BINARY_PATH: ${{ inputs.binary-path }}
+      run: |
+        set -euo pipefail
+        py_bin="$(command -v python3 || command -v python)"
+        "$py_bin" "$ACTION_ROOT/scripts/github-action/setup.py"

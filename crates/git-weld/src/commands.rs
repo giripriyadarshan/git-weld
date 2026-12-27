@@ -6,6 +6,7 @@ use crate::{
     eval::{self, EvalOptions},
     merge::{LineMerge, Versions},
     provider,
+    report::{self, ReportFormat, ReportOptions},
     semantic::SemanticMerge,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -118,6 +119,8 @@ pub enum Subcommand {
     Cache(CacheArgs),
     /// Replay historical merge commits and report decision quality metrics
     Eval(EvalArgs),
+    /// Summarize a .git-weld.log decision log as Markdown or JSON
+    Report(ReportArgs),
 }
 
 #[derive(Args, Debug)]
@@ -202,6 +205,28 @@ pub struct EvalArgs {
     pub json: bool,
 }
 
+#[derive(Args, Debug)]
+pub struct ReportArgs {
+    /// Git repository containing the decision log and unmerged index state
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+    /// Override decision log path (relative to --repo or absolute)
+    #[arg(long, env = "WELD_LOG_PATH", value_name = "PATH")]
+    pub log_path: Option<PathBuf>,
+    /// Include only records at or after this UTC RFC 3339 timestamp (YYYY-MM-DDTHH:MM:SSZ)
+    #[arg(long, value_name = "RFC3339", value_parser = parse_rfc3339_utc)]
+    pub since: Option<String>,
+    /// Output format
+    #[arg(long, value_enum, default_value_t = ReportFormat::Markdown)]
+    pub format: ReportFormat,
+    /// Treat a missing decision log as empty instead of failing
+    #[arg(long)]
+    pub allow_missing: bool,
+    /// Skip inspecting Git for currently unmerged files
+    #[arg(long)]
+    pub no_git: bool,
+}
+
 /// Dispatches a CLI subcommand and returns its process exit code.
 pub fn run(
     command: Subcommand,
@@ -215,7 +240,14 @@ pub fn run(
         Subcommand::Doctor(args) => run_doctor(&args, env, work_dir, stdout, stderr),
         Subcommand::Cache(args) => run_cache(&args, work_dir, stdout),
         Subcommand::Eval(args) => run_eval(&args, env, work_dir, stdout),
+        Subcommand::Report(args) => run_report(&args, work_dir, stdout),
     }
+}
+
+pub fn parse_rfc3339_utc(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    report::validate_rfc3339_utc(trimmed).map_err(str::to_owned)?;
+    Ok(trimmed.to_owned())
 }
 
 pub fn parse_timeout(value: &str) -> Result<Duration, String> {
@@ -652,6 +684,26 @@ fn run_eval(
     Ok(ExitCode::SUCCESS)
 }
 
+fn run_report(args: &ReportArgs, work_dir: &Path, stdout: &mut dyn Write) -> Result<ExitCode> {
+    let options = ReportOptions {
+        repo: &args.repo,
+        log_path: args.log_path.as_deref(),
+        since: args.since.as_deref(),
+        allow_missing: args.allow_missing,
+        no_git: args.no_git,
+    };
+    let report = report::build_report(&options, work_dir)?;
+    match args.format {
+        ReportFormat::Json => {
+            let _ = writeln!(stdout, "{}", serde_json::to_string_pretty(&report)?);
+        }
+        ReportFormat::Markdown => {
+            let _ = write!(stdout, "{}", report.format_markdown());
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn has_merge_driver_attr(content: &str) -> bool {
     content.lines().any(|line| {
         let trimmed = line.trim();
@@ -997,6 +1049,36 @@ mod tests {
             ok_out.contains("[ok] local attributes: merge=git-weld entry present"),
             "{ok_out}"
         );
+    }
+
+    #[test]
+    fn report_cli_parses_flags_and_validates_since() {
+        let parsed = TestCli::try_parse_from([
+            "git-weld",
+            "report",
+            "--repo",
+            "repo-dir",
+            "--log-path",
+            "custom.log",
+            "--since",
+            "2026-12-27T12:00:00Z",
+            "--format",
+            "json",
+            "--allow-missing",
+            "--no-git",
+        ])
+        .unwrap();
+        let Subcommand::Report(args) = parsed.command else {
+            panic!("expected report subcommand");
+        };
+        assert_eq!(args.repo, PathBuf::from("repo-dir"));
+        assert_eq!(args.log_path, Some(PathBuf::from("custom.log")));
+        assert_eq!(args.since.as_deref(), Some("2026-12-27T12:00:00Z"));
+        assert_eq!(args.format, ReportFormat::Json);
+        assert!(args.allow_missing);
+        assert!(args.no_git);
+
+        assert!(TestCli::try_parse_from(["git-weld", "report", "--since", "not-a-date"]).is_err());
     }
 }
 

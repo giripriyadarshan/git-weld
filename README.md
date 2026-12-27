@@ -92,6 +92,7 @@ git-weld: resolved 2 of 3 chunks; 1 left for manual resolution, at lines 9-19
 Useful day-to-day commands:
 
 - Preview decisions without resolving markers: `WELD_DRY_RUN=1 git merge <branch>`
+- Summarize `.git-weld.log` as Markdown or JSON: `git-weld report [--since <RFC3339>] [--format json]`
 - Inspect, prune, or clear cached decisions: `git-weld cache stats|prune|clear`
 - Benchmark a provider on historical merge commits: `git-weld eval --provider <name> [--json]`
 
@@ -138,7 +139,7 @@ With `gemini`, `clef`, `jev`, `openai`, or a remote `ollama` host, the code of e
 Full guides, configuration references, and architecture notes are published with mdBook on GitHub Pages:
 
 - **[Installation](https://giripriyadarshan.github.io/git-weld/getting-started/installation.html)** and **[Git Integration](https://giripriyadarshan.github.io/git-weld/getting-started/git-integration.html)**
-- **[Supported Languages](https://giripriyadarshan.github.io/git-weld/guide/languages.html)**, **[Decision Cache](https://giripriyadarshan.github.io/git-weld/guide/decision-cache.html)**, and **[Decision Log](https://giripriyadarshan.github.io/git-weld/guide/decision-log.html)**
+- **[Supported Languages](https://giripriyadarshan.github.io/git-weld/guide/languages.html)**, **[Decision Cache](https://giripriyadarshan.github.io/git-weld/guide/decision-cache.html)**, **[Decision Log](https://giripriyadarshan.github.io/git-weld/guide/decision-log.html)**, and **[GitHub Actions](https://giripriyadarshan.github.io/git-weld/guide/github-actions.html)**
 - **[Benchmarking with `eval`](https://giripriyadarshan.github.io/git-weld/guide/eval.html)** and **[Troubleshooting](https://giripriyadarshan.github.io/git-weld/guide/troubleshooting.html)**
 - **[CLI Reference](https://giripriyadarshan.github.io/git-weld/reference/cli.html)**, **[Environment Variables](https://giripriyadarshan.github.io/git-weld/reference/environment-variables.html)**, **[Schemas](https://giripriyadarshan.github.io/git-weld/reference/schemas.html)**, and **[Exit Codes](https://giripriyadarshan.github.io/git-weld/reference/exit-codes.html)**
 - **[Architecture Overview](https://giripriyadarshan.github.io/git-weld/architecture/overview.html)**, **[Adding a Provider](https://giripriyadarshan.github.io/git-weld/architecture/adding-a-provider.html)**, and **[Glossary](https://giripriyadarshan.github.io/git-weld/reference/glossary.html)**

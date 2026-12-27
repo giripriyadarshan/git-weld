@@ -20,7 +20,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://github.com/giripriyadarshan/git-we
 # Optional: --target x86_64-unknown-linux-gnu
 ```
 
-Equivalent environment variables are `GIT_WELD_VERSION`, `GIT_WELD_INSTALL_DIR`, and `GIT_WELD_TARGET`.
+Equivalent environment variables are `GIT_WELD_VERSION`, `GIT_WELD_INSTALL_DIR`, `GIT_WELD_TARGET`, and `GIT_WELD_VERIFY_ATTESTATION` (`1`/`true`/`yes`/`on`). Pass `--verify-attestation` to verify SLSA build provenance with `gh attestation verify` after mandatory SHA-256 verification.
 
 On Windows (PowerShell; defaults to `%LOCALAPPDATA%\Programs\git-weld\bin`):
 
@@ -28,11 +28,11 @@ On Windows (PowerShell; defaults to `%LOCALAPPDATA%\Programs\git-weld\bin`):
 irm https://github.com/giripriyadarshan/git-weld/releases/latest/download/install.ps1 | iex
 ```
 
-To pin a version or custom directory, download and invoke the script directly:
+To pin a version, custom directory, or verify build provenance, download and invoke the script directly:
 
 ```powershell
 Invoke-WebRequest -Uri https://github.com/giripriyadarshan/git-weld/releases/download/v<version>/install.ps1 -OutFile install.ps1
-.\install.ps1 -Version v<version> -InstallDir "$env:LOCALAPPDATA\Programs\git-weld\bin"
+.\install.ps1 -Version v<version> -InstallDir "$env:LOCALAPPDATA\Programs\git-weld\bin" -VerifyAttestation
 ```
 
 Note that `releases/latest` resolves only after a stable (non-prerelease) tag is published.
@@ -237,6 +237,18 @@ cargo install --path crates/git-weld --locked
 ```sh
 cargo install git-weld --locked
 ```
+
+## Option 9: GitHub Actions Setup (`actions/setup`)
+
+In GitHub Actions workflows, install `git-weld` with the composite setup action (pass an explicit `version` while only prereleases exist, or when pinning a commit SHA or floating tag):
+
+```yaml
+- uses: giripriyadarshan/git-weld/actions/setup@v0.1.0
+  with:
+    verify-attestation: "true"
+```
+
+See [GitHub Actions](../guide/github-actions.md) for automated pull request conflict analysis workflows.
 
 ## Verify Your Installation
 

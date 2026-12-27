@@ -132,12 +132,17 @@ impl Cache {
 
     fn prune_at(&self, now: u64) -> Option<usize> {
         let cutoff = expiry_cutoff(now);
-        self.connection
+        let removed = self
+            .connection
             .execute(
                 "DELETE FROM decisions WHERE created_at <= ?1",
                 params![cutoff],
             )
-            .ok()
+            .ok()?;
+        let _ = self
+            .connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Some(removed)
     }
 
     fn get_at(&self, key: &[u8; 32], now: u64) -> Option<Decision> {
@@ -444,6 +449,27 @@ mod tests {
         assert_eq!(stats.active_entries, 1);
         assert_eq!(stats.expired_entries, 0);
         assert_eq!(cache.prune_at(now), Some(0));
+    }
+
+    #[test]
+    fn prune_checkpoints_wal_file() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("git-weld/cache");
+        let cache = Cache::open(&db_path).unwrap();
+        let state = sample_state("src/lib.rs", 0, "fn alpha() { 10 }", "fn alpha() { 20 }");
+        let key = chunk_key("jev:jev-latest:v1", &state, 0);
+        let decision = Decision::new(MergeAction::TakeOurs, Confidence::new(0.98).unwrap(), "ok");
+
+        cache.put_at(&key, &decision, 100);
+        assert_eq!(cache.prune_at(100), Some(0));
+
+        let wal_path = dir.path().join("git-weld/cache-wal");
+        if wal_path.exists() {
+            assert_eq!(fs::metadata(&wal_path).unwrap().len(), 0);
+        }
+        drop(cache);
+        let reopened = Cache::open(&db_path).unwrap();
+        assert_eq!(reopened.get_at(&key, 100), Some(decision));
     }
 
     #[test]

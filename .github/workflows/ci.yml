@@ -62,3 +62,23 @@ jobs:
         with:
           kani-version: "0.69.0"
           args: "--workspace --output-format=terse -j"
+
+  github-action:
+    name: GitHub Action Integration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build git-weld binary
+        run: cargo build --locked --bin git-weld
+      - name: Smoke-test composite setup action
+        uses: ./actions/setup
+        with:
+          binary-path: target/debug/git-weld
+      - name: Verify installer syntax and run offline action tests
+        env:
+          GIT_WELD_TEST_BIN: ${{ github.workspace }}/target/debug/git-weld
+        run: |
+          sh -n scripts/install.sh
+          git-weld --version
+          python3 -m unittest discover -s scripts/github-action -p "test_*.py" -v

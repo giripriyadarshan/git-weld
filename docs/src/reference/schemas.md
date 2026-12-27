@@ -153,3 +153,46 @@ Output of `git-weld eval --json` (`EvalReport`):
   ]
 }
 ```
+
+## Merge Report JSON
+
+Output of `git-weld report --format json` (`MergeReport`):
+
+```json
+{
+  "total_chunks": 2,
+  "resolved_chunks": 1,
+  "unresolved_chunks": 1,
+  "cached_chunks": 0,
+  "files_decided": 2,
+  "combined_items_count": 1,
+  "all_resolved": false,
+  "unmerged_files": ["Cargo.lock", "src/manual.rs"],
+  "unlogged_unmerged_files": ["Cargo.lock"],
+  "decisions": [
+    {
+      "time": "2026-12-27T12:00:00Z",
+      "file": "src/lib.rs",
+      "chunk": 1,
+      "items": ["fn alpha"],
+      "lines": { "start": 1, "end": 3 },
+      "provider": "jev",
+      "decision": "TakeOurs",
+      "confidence": 0.98,
+      "reason": "jev-1.13.0 chose TakeOurs",
+      "resolved": true,
+      "cached": false
+    }
+  ],
+  "combined_items": [
+    {
+      "time": "2026-12-27T12:00:00Z",
+      "file": "src/shared.rs",
+      "item": "fn shared",
+      "divergence": "BothModified",
+      "lines": { "start": 1, "end": 6 },
+      "note": "both sides changed fn shared, but the edits do not overlap, so they were merged line by line"
+    }
+  ]
+}
+```

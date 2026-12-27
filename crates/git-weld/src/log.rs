@@ -8,7 +8,7 @@
 //! `<path>.1`.
 
 use crate::provider::MergeAction;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     fs::{self, OpenOptions},
@@ -21,7 +21,7 @@ use std::{
 pub(crate) const FILE_NAME: &str = ".git-weld.log";
 pub(crate) const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Record {
     /// When the merge ran, in UTC (RFC 3339), such as `2026-10-12T14:42:27Z`.
     pub(crate) time: String,
@@ -55,7 +55,23 @@ pub(crate) struct CombinedRecord {
     pub(crate) note: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct ParsedCombinedRecord {
+    pub(crate) time: String,
+    pub(crate) file: String,
+    pub(crate) item: String,
+    pub(crate) divergence: String,
+    pub(crate) lines: Option<Lines>,
+    pub(crate) note: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ParsedEntry {
+    Decision(Record),
+    Combined(ParsedCombinedRecord),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Lines {
     pub(crate) start: usize,
     pub(crate) end: usize,
@@ -67,6 +83,27 @@ impl From<RangeInclusive<usize>> for Lines {
             start: *lines.start(),
             end: *lines.end(),
         }
+    }
+}
+
+/// Parses a single JSON Lines entry from `.git-weld.log` into either a
+/// decision record or a combined-item record.
+pub(crate) fn parse_jsonl_line(line: &str) -> Result<ParsedEntry, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(line).map_err(|error| format!("malformed JSON: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "expected a JSON object".to_owned())?;
+    match object.get("kind") {
+        None | Some(serde_json::Value::Null) => serde_json::from_value(value)
+            .map(ParsedEntry::Decision)
+            .map_err(|error| format!("invalid decision record: {error}")),
+        Some(serde_json::Value::String(kind)) if kind == "combined" => {
+            serde_json::from_value(value)
+                .map(ParsedEntry::Combined)
+                .map_err(|error| format!("invalid combined-item record: {error}"))
+        }
+        Some(other) => Err(format!("unsupported log record kind `{other}`")),
     }
 }
 
@@ -345,6 +382,45 @@ mod tests {
         let rotate_error = append_with_rotation(&link, &[rec], Some(single_len)).unwrap_err();
         assert_eq!(rotate_error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(fs::read_to_string(&target).unwrap(), "unchanged\n");
+    }
+
+    #[test]
+    fn parses_decision_and_combined_jsonl_lines_and_rejects_invalid_entries() {
+        let decision_json = serde_json::to_string(&record(1, true)).unwrap();
+        assert_eq!(
+            parse_jsonl_line(&decision_json).unwrap(),
+            ParsedEntry::Decision(record(1, true))
+        );
+
+        let combined = CombinedRecord {
+            time: "2026-10-12T14:42:27Z".to_owned(),
+            kind: "combined",
+            file: "src/lib.rs".to_owned(),
+            item: "fn alpha".to_owned(),
+            divergence: "BothModified",
+            lines: Some(Lines::from(1..=6)),
+            note: "merged line by line".to_owned(),
+        };
+        let combined_json = serde_json::to_string(&combined).unwrap();
+        assert_eq!(
+            parse_jsonl_line(&combined_json).unwrap(),
+            ParsedEntry::Combined(ParsedCombinedRecord {
+                time: "2026-10-12T14:42:27Z".to_owned(),
+                file: "src/lib.rs".to_owned(),
+                item: "fn alpha".to_owned(),
+                divergence: "BothModified".to_owned(),
+                lines: Some(Lines::from(1..=6)),
+                note: "merged line by line".to_owned(),
+            })
+        );
+
+        assert!(parse_jsonl_line("not json").is_err());
+        assert!(parse_jsonl_line("[1, 2, 3]").is_err());
+        assert!(
+            parse_jsonl_line(r#"{"kind":"unknown","file":"src/lib.rs"}"#)
+                .unwrap_err()
+                .contains("unsupported log record kind")
+        );
     }
 }
 

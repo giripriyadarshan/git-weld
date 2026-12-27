@@ -1,0 +1,63 @@
+name: git-weld PR Conflict Check (on push)
+
+on:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: git-weld-push-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  # Required for sticky PR comments via the issues comments API.
+  pull-requests: write
+  issues: write
+  # If opting into `mode: pr`, change `contents: read` above to `contents: write`
+  # and enable "Allow GitHub Actions to create and approve pull requests" in
+  # Settings > Actions > General.
+
+jobs:
+  analyze-conflicts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Restore git-weld decision cache
+        uses: actions/cache@v4
+        with:
+          path: .git/git-weld
+          key: git-weld-cache-${{ github.run_id }}
+          restore-keys: |
+            git-weld-cache-
+
+      - name: Analyze conflicting pull requests
+        id: weld
+        uses: giripriyadarshan/git-weld@v0.1.0
+        env:
+          # Configure the secret matching your chosen provider:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        with:
+          mode: comment
+          provider: gemini
+          threshold: "0.95"
+          max-scan-prs: "30"
+          max-prs: "10"
+          include-diff: "true"
+          verify-attestation: "true"
+          # Optional: limit scans to opt-in PRs carrying a label.
+          # label: auto-weld
+          # Optional: while only prereleases exist, pin an explicit tag.
+          # version: v0.1.0-rc.5
+
+      - name: Upload resolved patch files
+        if: always() && steps.weld.outputs.resolvable-prs != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: git-weld-patches-${{ github.run_id }}
+          path: ${{ steps.weld.outputs.patches-dir }}
+          if-no-files-found: ignore

@@ -5,6 +5,7 @@ REPO="${GIT_WELD_REPO:-giripriyadarshan/git-weld}"
 VERSION="${GIT_WELD_VERSION:-}"
 INSTALL_DIR="${GIT_WELD_INSTALL_DIR:-${HOME}/.local/bin}"
 TARGET="${GIT_WELD_TARGET:-}"
+VERIFY_ATTESTATION="${GIT_WELD_VERIFY_ATTESTATION:-0}"
 TMPDIR_WORK=""
 
 usage() {
@@ -12,13 +13,14 @@ usage() {
 Install git-weld from GitHub Releases with SHA-256 verification.
 
 Usage:
-  install.sh [--version <version>] [--install-dir <dir>] [--target <triple>]
+  install.sh [--version <version>] [--install-dir <dir>] [--target <triple>] [--verify-attestation]
 
 Environment variables:
-  GIT_WELD_VERSION      Release version or tag to install (for example: 0.1.0 or v0.1.0)
-  GIT_WELD_INSTALL_DIR  Destination directory (default: $HOME/.local/bin)
-  GIT_WELD_TARGET       Override target triple (for example: x86_64-unknown-linux-gnu)
-  GIT_WELD_REPO         GitHub repository in owner/name format (default: giripriyadarshan/git-weld)
+  GIT_WELD_VERSION             Release version or tag to install (for example: 0.1.0 or v0.1.0)
+  GIT_WELD_INSTALL_DIR         Destination directory (default: $HOME/.local/bin)
+  GIT_WELD_TARGET              Override target triple (for example: x86_64-unknown-linux-gnu)
+  GIT_WELD_REPO                GitHub repository in owner/name format (default: giripriyadarshan/git-weld)
+  GIT_WELD_VERIFY_ATTESTATION  Verify SLSA build provenance with gh (1/true/yes/on)
 EOF
 }
 
@@ -45,6 +47,21 @@ validate_token() {
   case "${value}" in
     ""|*/*|*..*|*[!A-Za-z0-9._+-]*)
       err "invalid ${label}: ${value}"
+      ;;
+  esac
+}
+
+parse_bool() {
+  lower="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
+  case "${lower}" in
+    ""|0|false|no|off)
+      printf '0\n'
+      ;;
+    1|true|yes|on)
+      printf '1\n'
+      ;;
+    *)
+      err "invalid boolean value for GIT_WELD_VERIFY_ATTESTATION: $1"
       ;;
   esac
 }
@@ -193,6 +210,10 @@ while [ "$#" -gt 0 ]; do
       TARGET="$2"
       shift 2
       ;;
+    --verify-attestation)
+      VERIFY_ATTESTATION="1"
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -204,6 +225,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 validate_repo "${REPO}"
+VERIFY_ATTESTATION="$(parse_bool "${VERIFY_ATTESTATION}")"
 need_cmd uname
 need_cmd tar
 need_cmd mktemp
@@ -279,6 +301,12 @@ fi
 actual_sha="$(compute_sha256 "${ARCHIVE_PATH}" | tr 'A-F' 'a-f')"
 if [ "${actual_sha}" != "${expected_sha}" ]; then
   err "SHA-256 verification failed for ${ARCHIVE_NAME}: expected ${expected_sha}, got ${actual_sha}"
+fi
+
+if [ "${VERIFY_ATTESTATION}" = "1" ]; then
+  need_cmd gh
+  printf 'Verifying SLSA build provenance for %s...\n' "${ARCHIVE_NAME}"
+  gh attestation verify "${ARCHIVE_PATH}" --repo "${REPO}"
 fi
 
 tar -xzf "${ARCHIVE_PATH}" -C "${TMPDIR_WORK}"
