@@ -52,11 +52,11 @@ Prerelease tags (`-rc.N`) do not update the tap.
 Stable releases publish to the `giripriyadarshan/scoop-bucket` bucket (`x86_64` and `aarch64`):
 
 ```powershell
-scoop bucket add git-weld https://github.com/giripriyadarshan/scoop-bucket
+scoop bucket add giripriyadarshan https://github.com/giripriyadarshan/scoop-bucket
 scoop install git-weld
 ```
 
-Prerelease tags (`-rc.N`) do not update the bucket.
+If you already added this bucket for `grafr`, run `scoop update && scoop install git-weld`. Prerelease tags (`-rc.N`) do not update the bucket.
 
 ## Option 4: Prebuilt Binary via `cargo-binstall`
 
@@ -74,20 +74,82 @@ cargo binstall --git https://github.com/giripriyadarshan/git-weld git-weld
 
 `crates/git-weld/Cargo.toml` defines `[package.metadata.binstall]` pointing at GitHub Release archives, so `cargo-binstall` downloads the matching platform archive without compiling Rust or C dependencies.
 
-## Option 5: Debian (`.deb`) and RPM (`.rpm`) Packages
+## Option 5: Linux Repositories (APT, RPM, and Arch Linux)
 
-Every `v*` release publishes `.deb` and `.rpm` packages for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` on the [GitHub Releases page](https://github.com/giripriyadarshan/git-weld/releases).
+Stable releases publish signed packages to the shared `giripriyadarshan/apt-repo`, `giripriyadarshan/rpm-repo`, and `giripriyadarshan/arch-repo` repositories (GPG signing key fingerprint `CED6C117CF32AC79EDBDF3193A34B258F6DA2BBB`). Every `v*` release (including prereleases) also attaches `.deb`, `.rpm`, and `.pkg.tar.zst` files directly on the [GitHub Releases page](https://github.com/giripriyadarshan/git-weld/releases).
+
+### Debian / Ubuntu (APT)
+
+```sh
+sudo mkdir -p /usr/share/keyrings
+curl -fsSL https://giripriyadarshan.github.io/apt-repo/public.gpg \
+  | sudo gpg --dearmor -o /usr/share/keyrings/git-weld-archive-keyring.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/git-weld-archive-keyring.gpg] https://giripriyadarshan.github.io/apt-repo stable main" \
+  | sudo tee /etc/apt/sources.list.d/git-weld.list
+sudo apt-get update && sudo apt-get install -y git-weld
+```
+
+If you already configured `giripriyadarshan/apt-repo` for `grafr`, simply run `sudo apt-get update && sudo apt-get install -y git-weld`.
+
+### Fedora / RHEL / openSUSE (RPM)
+
+```sh
+# Fedora / RHEL / Rocky / AlmaLinux (dnf)
+sudo curl -fsSL https://giripriyadarshan.github.io/rpm-repo/git-weld.repo -o /etc/yum.repos.d/git-weld.repo
+sudo dnf install -y git-weld
+
+# openSUSE (zypper)
+sudo rpm --import https://giripriyadarshan.github.io/rpm-repo/public.gpg
+sudo zypper addrepo -f https://giripriyadarshan.github.io/rpm-repo/\$basearch git-weld
+sudo zypper install -y git-weld
+```
+
+### Arch Linux (Pacman)
+
+Add the signed Pacman repository (or reuse an existing `[grafr]` entry pointing at `https://giripriyadarshan.github.io/arch-repo/$arch`):
+
+```sh
+curl -fsSL https://giripriyadarshan.github.io/arch-repo/public.gpg | sudo pacman-key --add -
+sudo pacman-key --lsign-key CED6C117CF32AC79EDBDF3193A34B258F6DA2BBB
+```
+
+Add to `/etc/pacman.conf`:
+
+```ini
+[git-weld]
+Server = https://giripriyadarshan.github.io/arch-repo/$arch
+```
+
+Then sync and install:
+
+```sh
+sudo pacman -Syu git-weld
+```
+
+To build from the published `PKGBUILD` with `makepkg` instead:
+
+```sh
+git clone https://github.com/giripriyadarshan/arch-repo.git
+cd arch-repo/pkgbuilds/git-weld-bin
+makepkg -si
+```
+
+### Direct Package Download Fallback
 
 Verify the download against `SHA256SUMS`, then install with your system package manager:
 
 ```sh
 # Debian / Ubuntu:
 sha256sum --ignore-missing -c SHA256SUMS
-sudo dpkg -i git-weld_<version>-1_<arch>.deb
+sudo dpkg -i git-weld_<version>_<arch>.deb
 
 # Fedora / RHEL / openSUSE:
 sha256sum --ignore-missing -c SHA256SUMS
 sudo rpm -Uvh git-weld-<version>-1.<arch>.rpm
+
+# Arch Linux:
+sha256sum --ignore-missing -c SHA256SUMS
+sudo pacman -U git-weld-<version>-1-<arch>.pkg.tar.zst
 ```
 
 ## Option 6: Nix Flake
@@ -111,9 +173,9 @@ Every `v*` tag triggers `.github/workflows/release.yml` to build, attest, verify
 
 | Target | Archive Format | Extra Packages |
 |--------|----------------|----------------|
-| `x86_64-unknown-linux-gnu` | `.tgz` | `.deb`, `.rpm` |
+| `x86_64-unknown-linux-gnu` | `.tgz` | `.deb`, `.rpm`, `.pkg.tar.zst` |
 | `x86_64-unknown-linux-musl` | `.tgz` | |
-| `aarch64-unknown-linux-gnu` | `.tgz` | `.deb`, `.rpm` |
+| `aarch64-unknown-linux-gnu` | `.tgz` | `.deb`, `.rpm`, `.pkg.tar.zst` |
 | `aarch64-unknown-linux-musl` | `.tgz` | |
 | `aarch64-apple-darwin` | `.tgz` | |
 | `x86_64-apple-darwin` | `.tgz` | |

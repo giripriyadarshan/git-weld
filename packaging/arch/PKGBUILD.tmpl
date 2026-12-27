@@ -1,0 +1,26 @@
+# Maintainer: Giri Priyadarshan <github@services.giripriyadarshan.com>
+pkgname=git-weld-bin
+pkgver={{VERSION}}
+pkgrel=1
+pkgdesc="A semantic Git merge driver with a safe manual-conflict fallback"
+arch=('x86_64' 'aarch64')
+url="https://github.com/giripriyadarshan/git-weld"
+license=('MIT')
+depends=('gcc-libs' 'glibc')
+optdepends=('git: Git merge driver integration')
+provides=('git-weld')
+conflicts=('git-weld')
+source_x86_64=("$pkgname-$pkgver-x86_64.tgz::https://github.com/giripriyadarshan/git-weld/releases/download/{{TAG}}/git-weld-x86_64-unknown-linux-gnu-{{TAG}}.tgz")
+source_aarch64=("$pkgname-$pkgver-aarch64.tgz::https://github.com/giripriyadarshan/git-weld/releases/download/{{TAG}}/git-weld-aarch64-unknown-linux-gnu-{{TAG}}.tgz")
+sha256sums_x86_64=('{{SHA256_X86_64_UNKNOWN_LINUX_GNU}}')
+sha256sums_aarch64=('{{SHA256_AARCH64_UNKNOWN_LINUX_GNU}}')
+
+package() {
+  local _bin
+  _bin="$(find "${srcdir}" -type f -name git-weld | head -n 1)"
+  install -Dm755 "${_bin}" "${pkgdir}/usr/bin/git-weld"
+  local _dir
+  _dir="$(dirname "${_bin}")"
+  [ -f "${_dir}/README.md" ] && install -Dm644 "${_dir}/README.md" "${pkgdir}/usr/share/doc/git-weld/README.md"
+  [ -f "${_dir}/LICENSE" ] && install -Dm644 "${_dir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

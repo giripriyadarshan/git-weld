@@ -23,7 +23,7 @@ A model-agnostic semantic Git merge driver in Rust.
 
 ### 1. Install
 
-Install a prebuilt binary via the checksum-verified installer, Homebrew, Scoop, `cargo-binstall`, Nix, or `.deb`/`.rpm` packages, or build from source (requires Rust 1.90+, a C compiler for `ring`, bundled SQLite, and `tree-sitter` grammars, and Git; `cmake` is not required):
+Install a prebuilt binary via the checksum-verified installer, Homebrew, Scoop, signed Linux repositories (APT, RPM, Arch Pacman), `cargo-binstall`, or Nix, or build from source (requires Rust 1.90+, a C compiler for `ring`, bundled SQLite, and `tree-sitter` grammars, and Git; `cmake` is not required):
 
 ```sh
 # Linux / macOS checksum-verified installer (stable releases):
@@ -36,7 +36,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://github.com/giripriyadarshan/git-we
 # brew install giripriyadarshan/tap/git-weld
 
 # Scoop (Windows, stable releases):
-# scoop bucket add git-weld https://github.com/giripriyadarshan/scoop-bucket && scoop install git-weld
+# scoop bucket add giripriyadarshan https://github.com/giripriyadarshan/scoop-bucket && scoop install git-weld
 
 # cargo-binstall (or --git https://github.com/giripriyadarshan/git-weld for prereleases):
 # cargo binstall git-weld
@@ -49,7 +49,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://github.com/giripriyadarshan/git-we
 # cargo install --path crates/git-weld --locked
 ```
 
-`.deb` and `.rpm` packages (`x86_64` and `aarch64`) plus `SHA256SUMS` and GitHub build provenance attestations are published on every [GitHub Release](https://github.com/giripriyadarshan/git-weld/releases). See [Installation](https://giripriyadarshan.github.io/git-weld/getting-started/installation.html) for prerelease flags, checksum commands, and `gh attestation verify`.
+Stable releases publish to signed APT, RPM, and Arch Pacman repositories (`giripriyadarshan/apt-repo`, `giripriyadarshan/rpm-repo`, and `giripriyadarshan/arch-repo`), and every [GitHub Release](https://github.com/giripriyadarshan/git-weld/releases) attaches `.deb`, `.rpm`, `.pkg.tar.zst`, `SHA256SUMS`, and build provenance attestations. See [Installation](https://giripriyadarshan.github.io/git-weld/getting-started/installation.html) for repository setup, prerelease flags, checksum commands, and `gh attestation verify`.
 
 ### 2. Initialize a Repository
 
@@ -175,7 +175,7 @@ CODING_STANDARDS.md                    Coding standards and review invariants
 CONTRIBUTING.md                        Checks, adding a provider, and release workflow
 docs/                                  mdBook site (book.toml, src/) and ADRs (adr/)
 flake.nix                              Nix flake (package and dev shell)
-packaging/                             Homebrew formula and Scoop manifest templates
+packaging/                             nfpm config, Homebrew, Scoop, and Arch PKGBUILD templates
 scripts/                               Checksum-verified install.sh and install.ps1
 .github/workflows/                     CI, Docs (GitHub Pages), and Release workflows
 crates/git-weld/src/main.rs            Thin clap CLI entry point and ExitCode mapping

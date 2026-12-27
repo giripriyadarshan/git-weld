@@ -1,0 +1,31 @@
+name: git-weld
+arch: "${NFPM_ARCH}"
+platform: linux
+version: "${NFPM_VERSION}"
+release: "1"
+section: devel
+priority: optional
+maintainer: "Giri Priyadarshan <github@services.giripriyadarshan.com>"
+description: |
+  A semantic Git merge driver with a safe manual-conflict fallback.
+  Resolves overlapping AST-level conflicts using configurable models
+  while falling back to standard diff3 conflict markers whenever uncertain.
+homepage: "https://giripriyadarshan.github.io/git-weld/"
+license: "MIT"
+recommends:
+  - git
+contents:
+  - src: "${NFPM_BIN_PATH}"
+    dst: /usr/bin/git-weld
+    expand: true
+    file_info:
+      mode: 0755
+  - src: README.md
+    dst: /usr/share/doc/git-weld/README.md
+  - src: LICENSE
+    dst: /usr/share/licenses/git-weld/LICENSE
+archlinux:
+  pkgbase: git-weld
+  packager: "Giri Priyadarshan <github@services.giripriyadarshan.com>"
+rpm:
+  group: Development/Tools
