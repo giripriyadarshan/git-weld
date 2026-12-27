@@ -26,6 +26,10 @@ jobs:
     name: Package (${{ matrix.target }})
     needs: audit
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -35,41 +39,49 @@ jobs:
             archive: tgz
             musl: false
             native: true
+            linux_pkg: true
           - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
             archive: tgz
             musl: true
             native: true
+            linux_pkg: false
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             archive: tgz
             musl: false
             native: true
+            linux_pkg: true
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             archive: tgz
             musl: true
             native: true
+            linux_pkg: false
           - target: aarch64-apple-darwin
             os: macos-latest
             archive: tgz
             musl: false
             native: true
+            linux_pkg: false
           - target: x86_64-apple-darwin
             os: macos-latest
             archive: tgz
             musl: false
             native: false
+            linux_pkg: false
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
             musl: false
             native: true
+            linux_pkg: false
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
             archive: zip
             musl: false
             native: true
+            linux_pkg: false
     steps:
       - uses: actions/checkout@v7
 
@@ -156,6 +168,55 @@ jobs:
 
           echo "archive_name=${archive_name}" >> "$GITHUB_OUTPUT"
 
+      - name: Install cargo-deb
+        if: matrix.linux_pkg
+        uses: taiki-e/install-action@cargo-deb
+
+      - name: Install cargo-generate-rpm
+        if: matrix.linux_pkg
+        uses: taiki-e/install-action@cargo-generate-rpm
+
+      - name: Build .deb and .rpm packages
+        if: matrix.linux_pkg
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo deb -p git-weld --no-build --target "${TARGET}"
+          cp "target/${TARGET}/debian/"*.deb dist/
+          cargo generate-rpm -p git-weld --target "${TARGET}" --output dist/
+          (
+            cd dist
+            for pkg in *.deb *.rpm; do
+              sha256sum "${pkg}" > "${pkg}.sha256"
+            done
+          )
+
+      - name: Collect provenance attestation subjects
+        id: subjects
+        shell: bash
+        env:
+          ARCHIVE_NAME: ${{ steps.archive.outputs.archive_name }}
+          LINUX_PKG: ${{ matrix.linux_pkg }}
+        run: |
+          set -euo pipefail
+          {
+            echo "paths<<EOF"
+            echo "dist/${ARCHIVE_NAME}"
+            if [[ "${LINUX_PKG}" == "true" ]]; then
+              for pkg in dist/*.deb dist/*.rpm; do
+                echo "${pkg}"
+              done
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ steps.subjects.outputs.paths }}
+
       - name: Install cargo-binstall
         uses: cargo-bins/cargo-binstall@main
 
@@ -235,6 +296,18 @@ jobs:
             dist/${{ steps.archive.outputs.archive_name }}.sha256
           if-no-files-found: error
 
+      - name: Upload Linux package assets
+        if: matrix.linux_pkg
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-linux-pkg-${{ matrix.target }}
+          path: |
+            dist/*.deb
+            dist/*.deb.sha256
+            dist/*.rpm
+            dist/*.rpm.sha256
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
     needs: package
@@ -266,22 +339,216 @@ jobs:
           if [[ ! -s release-assets/RELEASE_NOTES.md ]]; then
             git-cliff --config cliff.toml --tag "${GITHUB_REF_NAME}" --unreleased --strip all -o release-assets/RELEASE_NOTES.md
           fi
+          cp scripts/install.sh release-assets/install.sh
+          cp scripts/install.ps1 release-assets/install.ps1
           cd release-assets
+          sha256sum install.sh > install.sh.sha256
+          sha256sum install.ps1 > install.ps1.sha256
           cat ./*.sha256 | sort -k 2 > SHA256SUMS
+          assets=(./*.tgz ./*.zip ./*.deb ./*.rpm install.sh install.ps1 ./*.sha256 SHA256SUMS)
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" ./*.tgz ./*.zip ./*.sha256 SHA256SUMS --clobber
+            gh release upload "${GITHUB_REF_NAME}" "${assets[@]}" --clobber
             gh release edit "${GITHUB_REF_NAME}" --notes-file RELEASE_NOTES.md
           else
             prerelease_args=()
             if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
               prerelease_args=(--prerelease)
             fi
-            gh release create "${GITHUB_REF_NAME}" ./*.tgz ./*.zip ./*.sha256 SHA256SUMS \
+            gh release create "${GITHUB_REF_NAME}" "${assets[@]}" \
               --title "${GITHUB_REF_NAME}" \
               --notes-file RELEASE_NOTES.md \
               --verify-tag \
               "${prerelease_args[@]}"
           fi
+
+  update-homebrew:
+    name: Update Homebrew Tap
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download packaged release assets
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Render Homebrew formula
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag.removeprefix("v")
+          assets = pathlib.Path("release-assets")
+
+          def read_sha(filename):
+              digest = (assets / f"{filename}.sha256").read_text().strip().split()[0].lower()
+              if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                  raise SystemExit(f"Invalid SHA-256 digest in {filename}.sha256: {digest}")
+              return digest
+
+          replacements = {
+              "{{VERSION}}": version,
+              "{{TAG}}": tag,
+              "{{SHA256_AARCH64_APPLE_DARWIN}}": read_sha(f"git-weld-aarch64-apple-darwin-{tag}.tgz"),
+              "{{SHA256_X86_64_APPLE_DARWIN}}": read_sha(f"git-weld-x86_64-apple-darwin-{tag}.tgz"),
+              "{{SHA256_AARCH64_UNKNOWN_LINUX_MUSL}}": read_sha(f"git-weld-aarch64-unknown-linux-musl-{tag}.tgz"),
+              "{{SHA256_X86_64_UNKNOWN_LINUX_MUSL}}": read_sha(f"git-weld-x86_64-unknown-linux-musl-{tag}.tgz"),
+          }
+
+          template = pathlib.Path("packaging/homebrew/git-weld.rb.tmpl").read_text()
+          for key, value in replacements.items():
+              template = template.replace(key, value)
+          if "{{" in template or "}}" in template:
+              raise SystemExit("Unreplaced placeholder left in rendered Homebrew formula")
+
+          out = pathlib.Path("rendered/git-weld.rb")
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_text(template)
+          PY
+
+      - name: Check Homebrew tap token
+        id: secret
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${HOMEBREW_TAP_TOKEN}" ]]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping Homebrew tap update."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout giripriyadarshan/homebrew-tap
+        if: steps.secret.outputs.present == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: giripriyadarshan/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+
+      - name: Commit and push formula update
+        if: steps.secret.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p tap/Formula
+          cp rendered/git-weld.rb tap/Formula/git-weld.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/git-weld.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew formula is already up to date for ${GITHUB_REF_NAME}."
+            exit 0
+          fi
+          git commit -m "git-weld ${GITHUB_REF_NAME#v}"
+          git push
+
+  update-scoop:
+    name: Update Scoop Bucket
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download packaged release assets
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Render and validate Scoop manifest
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag.removeprefix("v")
+          assets = pathlib.Path("release-assets")
+
+          def read_sha(filename):
+              digest = (assets / f"{filename}.sha256").read_text().strip().split()[0].lower()
+              if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                  raise SystemExit(f"Invalid SHA-256 digest in {filename}.sha256: {digest}")
+              return digest
+
+          replacements = {
+              "{{VERSION}}": version,
+              "{{TAG}}": tag,
+              "{{SHA256_X86_64_PC_WINDOWS_MSVC}}": read_sha(f"git-weld-x86_64-pc-windows-msvc-{tag}.zip"),
+              "{{SHA256_AARCH64_PC_WINDOWS_MSVC}}": read_sha(f"git-weld-aarch64-pc-windows-msvc-{tag}.zip"),
+          }
+
+          template = pathlib.Path("packaging/scoop/git-weld.json.tmpl").read_text()
+          for key, value in replacements.items():
+              template = template.replace(key, value)
+          if "{{" in template or "}}" in template:
+              raise SystemExit("Unreplaced placeholder left in rendered Scoop manifest")
+
+          parsed = json.loads(template)
+          if parsed["version"] != version:
+              raise SystemExit(f"Expected Scoop version {version}, got {parsed['version']}")
+
+          out = pathlib.Path("rendered/git-weld.json")
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_text(template)
+          PY
+
+      - name: Check Scoop bucket token
+        id: secret
+        env:
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SCOOP_BUCKET_TOKEN}" ]]; then
+            echo "::notice::SCOOP_BUCKET_TOKEN is not set; skipping Scoop bucket update."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout giripriyadarshan/scoop-bucket
+        if: steps.secret.outputs.present == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: giripriyadarshan/scoop-bucket
+          token: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          path: bucket
+
+      - name: Commit and push manifest update
+        if: steps.secret.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p bucket/bucket
+          cp rendered/git-weld.json bucket/bucket/git-weld.json
+          cd bucket
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/git-weld.json
+          if git diff --cached --quiet; then
+            echo "Scoop manifest is already up to date for ${GITHUB_REF_NAME}."
+            exit 0
+          fi
+          git commit -m "git-weld ${GITHUB_REF_NAME#v}"
+          git push
 
   publish:
     name: Publish to crates.io

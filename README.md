@@ -23,15 +23,33 @@ A model-agnostic semantic Git merge driver in Rust.
 
 ### 1. Install
 
-Install a prebuilt binary with [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall) or build from source (requires Rust 1.90+, a C compiler, and Git):
+Install a prebuilt binary via the checksum-verified installer, Homebrew, Scoop, `cargo-binstall`, Nix, or `.deb`/`.rpm` packages, or build from source (requires Rust 1.90+, a C compiler for `ring`, bundled SQLite, and `tree-sitter` grammars, and Git; `cmake` is not required):
 
 ```sh
-cargo binstall git-weld
-# Or directly from GitHub before a crates.io release:
-# cargo binstall --git https://github.com/giripriyadarshan/git-weld git-weld
-# Or from a local checkout:
+# Linux / macOS checksum-verified installer (stable releases):
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/giripriyadarshan/git-weld/releases/latest/download/install.sh | sh
+
+# Windows PowerShell checksum-verified installer (stable releases):
+# irm https://github.com/giripriyadarshan/git-weld/releases/latest/download/install.ps1 | iex
+
+# Homebrew (macOS / Linux, stable releases):
+# brew install giripriyadarshan/tap/git-weld
+
+# Scoop (Windows, stable releases):
+# scoop bucket add git-weld https://github.com/giripriyadarshan/scoop-bucket && scoop install git-weld
+
+# cargo-binstall (or --git https://github.com/giripriyadarshan/git-weld for prereleases):
+# cargo binstall git-weld
+
+# Nix flake:
+# nix profile install github:giripriyadarshan/git-weld
+
+# From crates.io or a local checkout:
+# cargo install git-weld --locked
 # cargo install --path crates/git-weld --locked
 ```
+
+`.deb` and `.rpm` packages (`x86_64` and `aarch64`) plus `SHA256SUMS` and GitHub build provenance attestations are published on every [GitHub Release](https://github.com/giripriyadarshan/git-weld/releases). See [Installation](https://giripriyadarshan.github.io/git-weld/getting-started/installation.html) for prerelease flags, checksum commands, and `gh attestation verify`.
 
 ### 2. Initialize a Repository
 
@@ -156,6 +174,9 @@ GLOSSARY.md                            Canonical domain terms
 CODING_STANDARDS.md                    Coding standards and review invariants
 CONTRIBUTING.md                        Checks, adding a provider, and release workflow
 docs/                                  mdBook site (book.toml, src/) and ADRs (adr/)
+flake.nix                              Nix flake (package and dev shell)
+packaging/                             Homebrew formula and Scoop manifest templates
+scripts/                               Checksum-verified install.sh and install.ps1
 .github/workflows/                     CI, Docs (GitHub Pages), and Release workflows
 crates/git-weld/src/main.rs            Thin clap CLI entry point and ExitCode mapping
 crates/git-weld/src/commands.rs        init, doctor, cache, and eval subcommands
