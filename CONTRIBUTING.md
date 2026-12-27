@@ -188,7 +188,7 @@ Releases are prepared locally with [`cargo-release`](https://github.com/crate-ci
    ```
 3. **Automated CI packaging and publishing (`.github/workflows/release.yml`):**
    - Pushing a `v*` tag triggers the `audit` job (`cargo audit --deny warnings`), which gates the entire workflow so a tag with known lockfile vulnerabilities or unsoundness warnings cannot be packaged or published.
-   - Once `audit` succeeds, the `package` matrix job verifies that `GITHUB_REF_NAME` matches `Cargo.toml`, builds release archives across all 7 targets, and tests each archive offline with `cargo-binstall`.
+   - Once `audit` succeeds, the `package` matrix job verifies that `GITHUB_REF_NAME` matches `Cargo.toml`, builds release archives across all 8 targets, and tests each archive offline with `cargo-binstall`.
    - Once all target archives succeed, the `release` job aggregates `SHA256SUMS`, extracts the current version's section with `git-cliff --tag "${GITHUB_REF_NAME}" --current --strip all`, and creates the GitHub Release (marking pre-release tags containing `-` with `--prerelease`).
    - Finally, the `publish` job authenticates with crates.io using OIDC Trusted Publishing (`rust-lang/crates-io-auth-action@v1`) and runs `cargo publish --locked --package git-weld` only after the GitHub Release assets required by `cargo-binstall` are live.
 

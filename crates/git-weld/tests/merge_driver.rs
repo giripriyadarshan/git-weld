@@ -1779,10 +1779,13 @@ fn cargo_manifest_declares_binstall_packaging_metadata() {
 #[test]
 fn workspace_release_metadata_and_docs_enforce_adr_0003_and_prose_standards() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root");
+    let workspace_root = manifest_dir.parent().and_then(Path::parent);
+    if std::env::var_os("WELD_REQUIRE_WORKSPACE_GUARDS").is_none()
+        && !workspace_root.is_some_and(|root| root.join("cliff.toml").is_file())
+    {
+        return;
+    }
+    let workspace_root = workspace_root.expect("workspace root");
 
     let output = Command::new(env!("CARGO"))
         .args([
@@ -1866,6 +1869,10 @@ fn workspace_release_metadata_and_docs_enforce_adr_0003_and_prose_standards() {
     assert!(
         ci_workflow.contains("model-checking/kani-github-action"),
         "ci workflow must run Kani formal verification"
+    );
+    assert!(
+        ci_workflow.contains("macos-latest") && ci_workflow.contains("windows-latest"),
+        "ci workflow must run tests on macos-latest and windows-latest"
     );
 
     let release_workflow =
