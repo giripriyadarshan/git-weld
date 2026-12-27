@@ -42,10 +42,11 @@ Files with any other extension fall back safely to standard diff3 line-merge con
 
 Covers `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.cts`, and `.tsx`.
 
-- **Recognized items:** exported and non-exported `function` (including generator functions), `class`, `abstract class`, `method`, `field`/`public_field`, `interface`, `type` alias, `enum`, `namespace`/`module`, `const`/`let`/`var` lexical declarations, and `import` statements.
-- **Containers (members chunked individually):** `class`, `abstract class`, and `namespace`/`module` declarations.
-- **Hoisted signatures:** functions, methods (and abstract/interface method signatures), classes and namespaces with one level of member signatures, interfaces, type aliases, enums, and single-declarator `const`/`let`/`var` bindings (cutting off arrow function and function expression bodies at the statement block).
-- **Reference queries:** JavaScript, TypeScript, and TSX use separate `tree-sitter` queries. TypeScript and TSX collect `type_identifier` references, and JavaScript/JSX and TSX also collect JSX opening and self-closing element component names.
+- **Recognized items:** exported (including named and anonymous `export default`) and non-exported `function` (including generator functions), `class`, `abstract class`, `method`, `field`/`public_field`, `interface`, `type` alias, `enum`, `namespace`/`module`, `const`/`let`/`var` lexical declarations, and `import` statements.
+- **Containers (members chunked individually):** `class` (including anonymous `export default class`), `abstract class`, and `namespace`/`module` declarations.
+- **Trivia attached to items:** comments and `decorator` nodes (so TypeScript and TSX method decorators remain attached to their method instead of becoming standalone items).
+- **Hoisted signatures:** functions (including named and anonymous default exports), methods (and abstract/interface method signatures, keeping leading decorators attached), classes and namespaces with one level of member signatures, interfaces, type aliases, enums, and single-declarator `const`/`let`/`var` bindings (cutting off arrow function and function expression bodies at the statement block).
+- **Reference queries:** JavaScript, TypeScript, and TSX use separate `tree-sitter` queries. All three collect superclass identifiers in `class ... extends ...` heritage clauses (including generic `extends Base<T>` clauses in TypeScript and TSX). TypeScript and TSX also collect `type_identifier` references, and JavaScript/JSX and TSX also collect JSX opening and self-closing element component names.
 - **Atomic literals in formatting comparison:** `string`, `template_string`, and `regex`.
 
 ## Combined-Item Formatting Rules
