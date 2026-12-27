@@ -407,93 +407,12 @@ impl<'a> SemanticMerge<'a> {
         language: Language,
         takes: &mut [Option<Version>],
     ) -> Result<(), SyntaxRollback> {
-        let probe = |fill: Version, candidate: &[Option<Version>]| -> Result<(), SyntaxError> {
+        rollback_takes(takes, |fill, candidate| {
             let rendered = self
                 .merge
                 .render(&spans(&self.chunks, candidate), Conflicts::Fill(fill));
             panic::catch_unwind(AssertUnwindSafe(|| check_syntax(language, &rendered.text)))
                 .unwrap_or(Err(SyntaxError::UnexpectedFailure))
-        };
-
-        let Err(first_error) = probe(Version::Ours, takes) else {
-            return Ok(());
-        };
-
-        let all_none = vec![None; takes.len()];
-        let ours_base_ok = probe(Version::Ours, &all_none).is_ok();
-        let theirs_base_ok = probe(Version::Theirs, &all_none).is_ok();
-        let fill = if !ours_base_ok && theirs_base_ok {
-            if probe(Version::Theirs, takes).is_ok() {
-                return Ok(());
-            }
-            Version::Theirs
-        } else {
-            Version::Ours
-        };
-        let other_fill = match fill {
-            Version::Ours => Version::Theirs,
-            Version::Theirs => Version::Ours,
-            Version::Base => Version::Ours,
-        };
-
-        let original: Vec<usize> = takes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, take)| take.is_some().then_some(index))
-            .collect();
-        let mut working = takes.to_vec();
-
-        // Step A: drop any chunk that fails syntax on its own under both fills
-        // (checking both avoids blaming one side of a symmetric mutual conflict
-        // because the fill happened to come from the other side).
-        for &index in &original {
-            let mut single = vec![None; takes.len()];
-            single[index] = working[index];
-            if probe(fill, &single).is_err() && probe(other_fill, &single).is_err() {
-                working[index] = None;
-            }
-        }
-
-        // Step B: if remaining resolved chunks still fail together, clear every
-        // chunk whose individual removal restores valid syntax under either fill
-        // (symmetric rollback).
-        if working.iter().any(Option::is_some) && probe(fill, &working).is_err() {
-            let remaining: Vec<usize> = working
-                .iter()
-                .enumerate()
-                .filter_map(|(index, take)| take.is_some().then_some(index))
-                .collect();
-            let mut culprits = Vec::new();
-            for index in remaining {
-                let mut without = working.clone();
-                without[index] = None;
-                if probe(fill, &without).is_ok() || probe(other_fill, &without).is_ok() {
-                    culprits.push(index);
-                }
-            }
-            if !culprits.is_empty() {
-                for index in culprits {
-                    working[index] = None;
-                }
-            }
-        }
-
-        // Step C: if syntax still fails (e.g. a 3-way mutual conflict), roll back all.
-        if working.iter().any(Option::is_some) && probe(fill, &working).is_err() {
-            working.fill(None);
-        }
-
-        let rolled_back: Vec<usize> = original
-            .iter()
-            .copied()
-            .filter(|&index| working[index].is_none())
-            .collect();
-        let all_rolled_back = rolled_back.len() == original.len();
-        takes.copy_from_slice(&working);
-        Err(SyntaxRollback {
-            error: first_error,
-            rolled_back,
-            all_rolled_back,
         })
     }
 
@@ -783,6 +702,123 @@ fn range_contains(outer: &Range<usize>, inner: &Range<usize>) -> bool {
     !outer.is_empty() && !inner.is_empty() && outer.start <= inner.start && inner.end <= outer.end
 }
 
+fn rollback_takes(
+    takes: &mut [Option<Version>],
+    probe: impl FnMut(Version, &[Option<Version>]) -> Result<(), SyntaxError>,
+) -> Result<(), SyntaxRollback> {
+    let len = takes.len();
+    let mut working = vec![None; len];
+    let mut single = vec![None; len];
+    let mut culprits = vec![false; len];
+    let mut dropped = vec![false; len];
+
+    if let Err(first_error) = rollback_takes_in_place(
+        takes,
+        &mut working,
+        &mut single,
+        &mut culprits,
+        &mut dropped,
+        probe,
+    ) {
+        let mut rolled_back = Vec::with_capacity(len);
+        for (index, &was_dropped) in dropped.iter().enumerate() {
+            if was_dropped {
+                rolled_back.push(index);
+            }
+        }
+        let all_rolled_back = takes.iter().all(Option::is_none);
+        return Err(SyntaxRollback {
+            error: first_error,
+            rolled_back,
+            all_rolled_back,
+        });
+    }
+    Ok(())
+}
+
+fn any_some(slots: &[Option<Version>]) -> bool {
+    slots.iter().any(Option::is_some)
+}
+
+fn rollback_takes_in_place(
+    takes: &mut [Option<Version>],
+    working: &mut [Option<Version>],
+    single: &mut [Option<Version>],
+    culprits: &mut [bool],
+    dropped: &mut [bool],
+    mut probe: impl FnMut(Version, &[Option<Version>]) -> Result<(), SyntaxError>,
+) -> Result<(), SyntaxError> {
+    let Err(first_error) = probe(Version::Ours, takes) else {
+        return Ok(());
+    };
+
+    let len = takes.len();
+    single.fill(None);
+    let ours_base_ok = probe(Version::Ours, single).is_ok();
+    let theirs_base_ok = probe(Version::Theirs, single).is_ok();
+    let fill = if !ours_base_ok && theirs_base_ok {
+        if probe(Version::Theirs, takes).is_ok() {
+            return Ok(());
+        }
+        Version::Theirs
+    } else {
+        Version::Ours
+    };
+    let other_fill = match fill {
+        Version::Ours => Version::Theirs,
+        Version::Theirs => Version::Ours,
+        Version::Base => Version::Ours,
+    };
+
+    working.copy_from_slice(takes);
+    culprits.fill(false);
+
+    // Step A: drop any chunk that fails syntax on its own under both fills
+    // (checking both avoids blaming one side of a symmetric mutual conflict
+    // because the fill happened to come from the other side).
+    for index in 0..len {
+        if takes[index].is_some() {
+            single[index] = working[index];
+            if probe(fill, single).is_err() && probe(other_fill, single).is_err() {
+                working[index] = None;
+            }
+            single[index] = None;
+        }
+    }
+
+    // Step B: if remaining resolved chunks still fail together, clear every
+    // chunk whose individual removal restores valid syntax under either fill
+    // (symmetric rollback).
+    if any_some(working) && probe(fill, working).is_err() {
+        for index in 0..len {
+            if let Some(saved) = working[index] {
+                working[index] = None;
+                let restored = probe(fill, working).is_ok() || probe(other_fill, working).is_ok();
+                working[index] = Some(saved);
+                if restored {
+                    culprits[index] = true;
+                }
+            }
+        }
+        for index in 0..len {
+            if culprits[index] {
+                working[index] = None;
+            }
+        }
+    }
+
+    // Step C: if syntax still fails (e.g. a 3-way mutual conflict), roll back all.
+    if any_some(working) && probe(fill, working).is_err() {
+        working.fill(None);
+    }
+
+    for index in 0..len {
+        dropped[index] = takes[index].is_some() && working[index].is_none();
+    }
+    takes.copy_from_slice(working);
+    Err(first_error)
+}
+
 fn spans(chunks: &[Chunk], takes: &[Option<Version>]) -> Vec<Span> {
     chunks
         .iter()
@@ -835,14 +871,25 @@ fn widen_chunks(merge: &LineMerge, analysis: &Analysis) -> Vec<Chunk> {
 
 fn merge_overlapping(mut spans: Vec<Range<usize>>) -> Vec<Range<usize>> {
     spans.sort_by_key(|span| (span.start, span.end));
-    let mut merged: Vec<Range<usize>> = Vec::with_capacity(spans.len());
-    for span in spans {
-        match merged.last_mut() {
-            Some(last) if span.start < last.end => last.end = last.end.max(span.end),
-            _ => merged.push(span),
+    let len = merge_sorted_overlapping_in_place(&mut spans);
+    spans.truncate(len);
+    spans
+}
+
+fn merge_sorted_overlapping_in_place(spans: &mut [Range<usize>]) -> usize {
+    if spans.is_empty() {
+        return 0;
+    }
+    let mut write = 0;
+    for read in 1..spans.len() {
+        if spans[read].start < spans[write].end {
+            spans[write].end = spans[write].end.max(spans[read].end);
+        } else {
+            write += 1;
+            spans[write] = spans[read].clone();
         }
     }
-    merged
+    write + 1
 }
 
 // What a chunk must cover in one version.
@@ -2397,5 +2444,215 @@ def other():
             }
         }
         assert!(decided > 50, "only {decided} chunks were decidable");
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    fn symbolic_take() -> Option<Version> {
+        let choice: u8 = kani::any();
+        kani::assume(choice <= 2);
+        match choice {
+            0 => None,
+            1 => Some(Version::Ours),
+            _ => Some(Version::Theirs),
+        }
+    }
+
+    fn oracle_probe(oracle: u16, fill: Version, candidate: &[Option<Version>]) -> bool {
+        let mut mask = 0u32;
+        for index in 0..3 {
+            if index < candidate.len() && candidate[index].is_some() {
+                mask |= 1u32 << index;
+            }
+        }
+        let bit = if fill == Version::Theirs { 8 } else { 0 } + mask;
+        ((oracle >> bit) & 1) == 1
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_rollback_takes_sound_monotonic_and_accurate() {
+        let len: usize = kani::any();
+        kani::assume((1..=3).contains(&len));
+
+        let mut original = [None; 3];
+        let mut has_some = false;
+        for slot in &mut original[..len] {
+            *slot = symbolic_take();
+            if slot.is_some() {
+                has_some = true;
+            }
+        }
+        kani::assume(has_some);
+
+        let oracle: u16 = kani::any();
+        let mut takes = original;
+        let mut working = [None; 3];
+        let mut single = [None; 3];
+        let mut culprits = [false; 3];
+        let mut dropped = [false; 3];
+        let result = rollback_takes_in_place(
+            &mut takes[..len],
+            &mut working[..len],
+            &mut single[..len],
+            &mut culprits[..len],
+            &mut dropped[..len],
+            |fill, candidate| {
+                if oracle_probe(oracle, fill, candidate) {
+                    Ok(())
+                } else {
+                    Err(SyntaxError::At { line: 1, column: 1 })
+                }
+            },
+        );
+
+        let empty = [None; 3];
+        let ours_empty_ok = oracle_probe(oracle, Version::Ours, &empty[..len]);
+        let theirs_empty_ok = oracle_probe(oracle, Version::Theirs, &empty[..len]);
+        let ours_orig_ok = oracle_probe(oracle, Version::Ours, &original[..len]);
+        let theirs_orig_ok = oracle_probe(oracle, Version::Theirs, &original[..len]);
+        let chosen_fill = if !ours_empty_ok && theirs_empty_ok {
+            Version::Theirs
+        } else {
+            Version::Ours
+        };
+
+        // Monotonicity: rollback never invents or flips a resolution.
+        for i in 0..len {
+            assert!(takes[i] == original[i] || takes[i].is_none());
+        }
+
+        match result {
+            Ok(()) => {
+                assert_eq!(&takes[..len], &original[..len]);
+                assert!(ours_orig_ok || (!ours_empty_ok && theirs_empty_ok && theirs_orig_ok));
+            }
+            Err(_) => {
+                let all_none = !any_some(&takes[..len]);
+                assert!(all_none || oracle_probe(oracle, chosen_fill, &takes[..len]));
+                let mut any_dropped = false;
+                for i in 0..len {
+                    let expected_drop = original[i].is_some() && takes[i].is_none();
+                    assert_eq!(dropped[i], expected_drop);
+                    if expected_drop {
+                        any_dropped = true;
+                    }
+                }
+                assert!(any_dropped);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_rollback_isolates_single_invalid_chunk() {
+        let len = 3usize;
+        let mut original = [None; 3];
+        let mut count = 0usize;
+        for slot in &mut original {
+            *slot = symbolic_take();
+            if slot.is_some() {
+                count += 1;
+            }
+        }
+        kani::assume(count >= 2);
+
+        let bad: usize = kani::any();
+        kani::assume(bad < len && original[bad].is_some());
+
+        let oracle: u16 = kani::any();
+        let empty = [None; 3];
+        let mut only_bad = [None; 3];
+        only_bad[bad] = original[bad];
+        let mut without_bad = original;
+        without_bad[bad] = None;
+
+        kani::assume(oracle_probe(oracle, Version::Ours, &empty));
+        kani::assume(!oracle_probe(oracle, Version::Ours, &only_bad));
+        kani::assume(!oracle_probe(oracle, Version::Theirs, &only_bad));
+        kani::assume(!oracle_probe(oracle, Version::Ours, &original));
+        kani::assume(oracle_probe(oracle, Version::Ours, &without_bad));
+        for i in 0..len {
+            if i != bad && original[i].is_some() {
+                let mut only_i = [None; 3];
+                only_i[i] = original[i];
+                kani::assume(oracle_probe(oracle, Version::Ours, &only_i));
+            }
+        }
+
+        let mut takes = original;
+        let mut working = [None; 3];
+        let mut single = [None; 3];
+        let mut culprits = [false; 3];
+        let mut dropped = [false; 3];
+        let result = rollback_takes_in_place(
+            &mut takes,
+            &mut working,
+            &mut single,
+            &mut culprits,
+            &mut dropped,
+            |fill, candidate| {
+                if oracle_probe(oracle, fill, candidate) {
+                    Ok(())
+                } else {
+                    Err(SyntaxError::At { line: 1, column: 1 })
+                }
+            },
+        );
+        assert!(result.is_err());
+
+        for i in 0..len {
+            if i == bad {
+                assert!(dropped[i]);
+                assert!(takes[i].is_none());
+            } else {
+                assert!(!dropped[i]);
+                assert_eq!(takes[i], original[i]);
+            }
+        }
+    }
+
+    fn symbolic_span() -> Range<usize> {
+        let start: usize = kani::any();
+        let end: usize = kani::any();
+        kani::assume(start < end && end <= 8);
+        start..end
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_merge_overlapping_preserves_union_and_disjointness() {
+        let len: usize = kani::any();
+        kani::assume(len <= 3);
+
+        let s0 = symbolic_span();
+        let s1 = symbolic_span();
+        let s2 = symbolic_span();
+        if len >= 2 {
+            kani::assume((s0.start, s0.end) <= (s1.start, s1.end));
+        }
+        if len == 3 {
+            kani::assume((s1.start, s1.end) <= (s2.start, s2.end));
+        }
+
+        let original = [s0, s1, s2];
+        let mut work = original.clone();
+        let merged_len = merge_sorted_overlapping_in_place(&mut work[..len]);
+        assert!(merged_len <= len);
+
+        for span in &work[..merged_len] {
+            assert!(span.start < span.end);
+        }
+        for pair in work[..merged_len].windows(2) {
+            assert!(pair[0].end <= pair[1].start);
+        }
+
+        let point: usize = kani::any();
+        let in_original = original[..len].iter().any(|span| span.contains(&point));
+        let in_merged = work[..merged_len].iter().any(|span| span.contains(&point));
+        assert_eq!(in_original, in_merged);
     }
 }

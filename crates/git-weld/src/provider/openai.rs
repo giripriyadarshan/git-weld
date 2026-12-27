@@ -145,6 +145,15 @@ fn batch_schema() -> Value {
     let mut item_schema = Decision::json_schema();
     if let Some(map) = item_schema.as_object_mut() {
         map.remove("$schema");
+        if let Some(confidence) = map
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+            .and_then(|properties| properties.get_mut("confidence"))
+            .and_then(Value::as_object_mut)
+        {
+            confidence.remove("minimum");
+            confidence.remove("maximum");
+        }
     }
     json!({
         "type": "object",
@@ -159,10 +168,18 @@ fn batch_schema() -> Value {
     })
 }
 
+fn supports_temperature(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    !["o1", "o3", "o4", "gpt-5"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
-    temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
     messages: [Message; 2],
     response_format: ResponseFormat,
 }
@@ -189,10 +206,11 @@ struct JsonSchemaSpec {
 
 fn encode_request(model: &str, state: &SemanticState) -> Result<(Vec<u8>, bool), ProviderError> {
     let schema = batch_schema();
+    let temperature = supports_temperature(model).then_some(0.0);
     trim_and_encode(state, MAX_REQUEST_BYTES, |candidate| {
         let request = ChatRequest {
             model,
-            temperature: 0.0,
+            temperature,
             messages: [
                 Message {
                     role: "system",
@@ -372,6 +390,12 @@ mod tests {
         assert!(!validator.is_valid(&json!({
             "decisions": [{"decision": "TakeBoth", "confidence": 0.5, "reason": ""}]
         })));
+        let confidence_schema =
+            schema["properties"]["decisions"]["items"]["properties"]["confidence"]
+                .as_object()
+                .unwrap();
+        assert!(!confidence_schema.contains_key("minimum"));
+        assert!(!confidence_schema.contains_key("maximum"));
 
         let s = state();
         let (body, trimmed) = encode_request("gpt-4.1-mini", &s).unwrap();
@@ -381,6 +405,30 @@ mod tests {
         assert_eq!(parsed["response_format"]["type"], "json_schema");
         assert_eq!(parsed["response_format"]["json_schema"]["strict"], true);
         assert_eq!(parsed["messages"][1]["content"], s.to_string());
+
+        for model in [
+            "o1",
+            "o1-mini",
+            "O1-pro",
+            "o3",
+            "o3-mini",
+            "o4",
+            "O4-mini",
+            "gpt-5",
+            "GPT-5-mini",
+        ] {
+            let (body, _) = encode_request(model, &s).unwrap();
+            let parsed: Value = serde_json::from_slice(&body).unwrap();
+            assert!(
+                !parsed.as_object().unwrap().contains_key("temperature"),
+                "expected temperature to be omitted for {model}: {parsed}"
+            );
+        }
+        for model in ["gpt-4.1-mini", "gpt-4o", "o2-custom", "local-llm"] {
+            let (body, _) = encode_request(model, &s).unwrap();
+            let parsed: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(parsed["temperature"], 0.0, "model: {model}");
+        }
     }
 
     #[test]

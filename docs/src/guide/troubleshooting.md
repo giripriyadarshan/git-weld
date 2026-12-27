@@ -4,7 +4,7 @@ When `git-weld` leaves conflicts for manual resolution or does not appear to run
 
 ## Running `git-weld doctor`
 
-Check your Git installation, repository setup, `.gitattributes`, decision cache, and provider configuration:
+Check your Git installation, `git-weld` availability on `PATH`, repository setup (`merge.git-weld.driver`, `merge.git-weld.recursive = binary`), `.gitattributes` and `<git-common-dir>/info/attributes`, decision cache, and provider configuration:
 
 ```sh
 git-weld doctor --provider ollama
@@ -19,7 +19,7 @@ git-weld doctor --provider ollama --live
 ### Status Prefixes and Exit Codes
 
 - `[ok]`: check passed.
-- `[warn]`: non-fatal advisory (for example, running outside a Git repository or missing `.gitattributes` entry). Does not fail `doctor`.
+- `[warn]`: non-fatal advisory (for example, `git-weld` not found on `PATH`, running outside a Git repository, `merge.git-weld.recursive` not set to `binary`, or no active `merge=git-weld` entry in `.gitattributes` or `<git-common-dir>/info/attributes`). Does not fail `doctor`.
 - `[fail]`: blocking problem (for example, `git` missing on `PATH`, unreadable cache, invalid provider config, or failed `--live` probe). Written to stderr; `doctor` exits with code `1`.
 
 When zero `[fail]` lines occur, `doctor` exits `0`.
@@ -32,13 +32,14 @@ When zero `[fail]` lines occur, `doctor` exits `0`.
    ```sh
    git check-attr merge path/to/file.rs
    ```
-   Expected output: `path/to/file.rs: merge: git-weld`. If it reports `unspecified`, add the extension to `.gitattributes` or `.git/info/attributes` (or re-run `git-weld init`).
+   Expected output: `path/to/file.rs: merge: git-weld`. If it reports `unspecified`, add the extension to `.gitattributes` or `<git-common-dir>/info/attributes` (for example, with `git-weld init` or `git-weld init --local-attributes`).
 2. **Check local merge driver config:**
    ```sh
    git config --local --get merge.git-weld.driver
+   git config --local --get merge.git-weld.recursive
    ```
-   Remember that `.git/config` is not cloned; run `git-weld init` once per clone.
-3. **Verify `git-weld` is on `PATH`:** Git invokes the driver command in a non-interactive shell. Ensure `~/.cargo/bin` or your install directory is on `PATH`.
+   Remember that `.git/config` is not cloned; run `git-weld init` once per clone. `merge.git-weld.recursive` should be `binary`.
+3. **Verify `git-weld` is on `PATH`:** Git invokes the driver command in a non-interactive shell. Ensure `~/.cargo/bin` or your install directory is on `PATH` (`git-weld doctor` warns if `git-weld` cannot be resolved from `PATH`).
 4. **Understand `recursive = binary`:** Internal common-ancestor merges during criss-cross merges intentionally bypass `git-weld`.
 
 ### Missing Credentials in GUI Git Clients or Editors

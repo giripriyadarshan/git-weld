@@ -38,15 +38,16 @@ git-weld init [OPTIONS]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--provider <NAME>` | Unset | Bakes `--provider <NAME>` into `merge.git-weld.driver` (`[A-Za-z0-9_-]+`). |
+| `--provider <NAME>` | Unset | Bakes `--provider <NAME>` into `merge.git-weld.driver` (must match `clef`, `gemini`, `jev`, `manual`, `mock`, `ollama`, or `openai`, case-insensitive). |
 | `--threshold <FLOAT>` | Unset | Bakes `--threshold <FLOAT>` into `merge.git-weld.driver` (`(0, 1]`). |
-| `--extensions <LIST>` | All 11 supported | Comma-separated extensions for `.gitattributes` (leading dots optional). |
-| `--no-gitattributes` | `false` | Do not create or update `.gitattributes`. |
+| `--extensions <LIST>` | All 11 supported | Comma-separated extensions for `.gitattributes` or `<git-common-dir>/info/attributes` (leading dots optional). |
+| `--local-attributes` | `false` | Write `merge=git-weld` entries to `<git-common-dir>/info/attributes` instead of `.gitattributes` (conflicts with `--no-gitattributes`). |
+| `--no-gitattributes` | `false` | Do not create or update `.gitattributes` (conflicts with `--local-attributes`). |
 | `--no-exclude` | `false` | Do not add `.git-weld.log` and `.git-weld.log.1` to `<git-common-dir>/info/exclude`. |
 
 ## `git-weld doctor`
 
-Checks Git availability, repository integration, `.gitattributes`, decision cache health, and provider configuration.
+Checks Git availability, `git-weld` on `PATH`, repository integration (including `merge.git-weld.recursive = binary`), `.gitattributes` and `<git-common-dir>/info/attributes`, decision cache health, and provider configuration.
 
 ```text
 git-weld doctor [OPTIONS]

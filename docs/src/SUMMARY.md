@@ -44,3 +44,5 @@
 - [ADR-0001: Same-File Signature Hoisting](architecture/adr-0001.md)
 - [ADR-0002: SQLite Decision Cache](architecture/adr-0002.md)
 - [ADR-0003: CI-Gated Crates.io Publishing](architecture/adr-0003.md)
+- [ADR-0004: Kani Formal Verification](architecture/adr-0004.md)
+- [ADR-0005: Multi-Channel Packaging](architecture/adr-0005.md)

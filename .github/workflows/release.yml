@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  NFPM_VERSION_CLI: "2.49.2"
+
 jobs:
   audit:
     name: Security Audit
@@ -26,6 +29,10 @@ jobs:
     name: Package (${{ matrix.target }})
     needs: audit
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -156,6 +163,12 @@ jobs:
 
           echo "archive_name=${archive_name}" >> "$GITHUB_OUTPUT"
 
+      - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: "dist/${{ steps.archive.outputs.archive_name }}"
+
       - name: Install cargo-binstall
         uses: cargo-bins/cargo-binstall@main
 
@@ -235,9 +248,133 @@ jobs:
             dist/${{ steps.archive.outputs.archive_name }}.sha256
           if-no-files-found: error
 
+  build-linux-packages:
+    name: Build Linux Packages (.deb, .rpm, .pkg.tar.zst)
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve crate version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          py_bin="$(command -v python3 || command -v python)"
+          version="$("$py_bin" -c '
+          import json, subprocess
+          out = subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"])
+          meta = json.loads(out)
+          pkg = next(p for p in meta["packages"] if p["name"] == "git-weld")
+          print(pkg["version"])
+          ')"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Download Linux release archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*-unknown-linux-gnu
+          path: linux-archives
+          merge-multiple: true
+
+      - name: Install nfpm ${{ env.NFPM_VERSION_CLI }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION_CLI}/nfpm_${NFPM_VERSION_CLI}_Linux_x86_64.tar.gz" \
+            | tar -xz -C /tmp nfpm
+          sudo install -m 0755 /tmp/nfpm /usr/local/bin/nfpm
+          rm -f /tmp/nfpm
+
+      - name: Build .deb, .rpm, and Arch .pkg.tar.zst packages
+        env:
+          PACKAGE_SIGNING_GPG_PRIVATE_KEY: ${{ secrets.PACKAGE_SIGNING_GPG_PRIVATE_KEY }}
+          NFPM_VERSION: ${{ steps.meta.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          NFPM_CFG="packaging/nfpm.yaml"
+          if [[ -n "${PACKAGE_SIGNING_GPG_PRIVATE_KEY}" ]]; then
+            printf '%s\n' "${PACKAGE_SIGNING_GPG_PRIVATE_KEY}" > "$RUNNER_TEMP/gpg-signing.key"
+            chmod 600 "$RUNNER_TEMP/gpg-signing.key"
+            NFPM_CFG="$RUNNER_TEMP/nfpm-effective.yaml"
+            cp packaging/nfpm.yaml "$NFPM_CFG"
+            printf '\nsignature:\n  key_file: "%s"\n' "$RUNNER_TEMP/gpg-signing.key" >> "$NFPM_CFG"
+          fi
+
+          mkdir -p dist-linux
+          for pair in "amd64:x86_64-unknown-linux-gnu" "arm64:aarch64-unknown-linux-gnu"; do
+            arch="${pair%%:*}"
+            triple="${pair#*:}"
+            archive="linux-archives/git-weld-${triple}-v${NFPM_VERSION}.tgz"
+            if [[ ! -f "${archive}" ]]; then
+              echo "::error::Missing Linux archive: ${archive}"
+              exit 1
+            fi
+            extract_dir="$RUNNER_TEMP/extract-${arch}"
+            rm -rf "${extract_dir}"
+            mkdir -p "${extract_dir}"
+            tar -xzf "${archive}" -C "${extract_dir}"
+            bin_path="$(find "${extract_dir}" -type f -name git-weld | head -n 1 || true)"
+            if [[ -z "${bin_path}" ]]; then
+              echo "::error::Could not locate 'git-weld' binary inside ${archive}"
+              exit 1
+            fi
+            chmod 0755 "${bin_path}"
+
+            export NFPM_ARCH="${arch}"
+            export NFPM_BIN_PATH="${bin_path}"
+            nfpm package --config "${NFPM_CFG}" --packager deb --target dist-linux/
+            nfpm package --config "${NFPM_CFG}" --packager rpm --target dist-linux/
+            nfpm package --config "${NFPM_CFG}" --packager archlinux --target dist-linux/
+          done
+
+          (
+            cd dist-linux
+            shopt -s nullglob
+            for pkg in *.deb *.rpm *.pkg.tar.zst; do
+              sha256sum "${pkg}" > "${pkg}.sha256"
+            done
+          )
+          ls -lh dist-linux
+
+      - name: Collect provenance attestation subjects
+        id: subjects
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          {
+            echo "paths<<EOF"
+            for pkg in dist-linux/*.deb dist-linux/*.rpm dist-linux/*.pkg.tar.zst; do
+              echo "${pkg}"
+            done
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance for Linux packages
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: ${{ steps.subjects.outputs.paths }}
+
+      - name: Upload Linux package assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-linux-packages
+          path: dist-linux/*
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
-    needs: package
+    needs:
+      - package
+      - build-linux-packages
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -266,21 +403,577 @@ jobs:
           if [[ ! -s release-assets/RELEASE_NOTES.md ]]; then
             git-cliff --config cliff.toml --tag "${GITHUB_REF_NAME}" --unreleased --strip all -o release-assets/RELEASE_NOTES.md
           fi
+          cp scripts/install.sh release-assets/install.sh
+          cp scripts/install.ps1 release-assets/install.ps1
           cd release-assets
+          sha256sum install.sh > install.sh.sha256
+          sha256sum install.ps1 > install.ps1.sha256
           cat ./*.sha256 | sort -k 2 > SHA256SUMS
+          shopt -s nullglob
+          assets=(./*.tgz ./*.zip ./*.deb ./*.rpm ./*.pkg.tar.zst install.sh install.ps1 ./*.sha256 SHA256SUMS)
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" ./*.tgz ./*.zip ./*.sha256 SHA256SUMS --clobber
+            gh release upload "${GITHUB_REF_NAME}" "${assets[@]}" --clobber
             gh release edit "${GITHUB_REF_NAME}" --notes-file RELEASE_NOTES.md
           else
             prerelease_args=()
             if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
               prerelease_args=(--prerelease)
             fi
-            gh release create "${GITHUB_REF_NAME}" ./*.tgz ./*.zip ./*.sha256 SHA256SUMS \
+            gh release create "${GITHUB_REF_NAME}" "${assets[@]}" \
               --title "${GITHUB_REF_NAME}" \
               --notes-file RELEASE_NOTES.md \
               --verify-tag \
               "${prerelease_args[@]}"
+          fi
+
+  update-homebrew:
+    name: Update Homebrew Tap
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download packaged release assets
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Render Homebrew formula
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag.removeprefix("v")
+          assets = pathlib.Path("release-assets")
+
+          def read_sha(filename):
+              digest = (assets / f"{filename}.sha256").read_text().strip().split()[0].lower()
+              if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                  raise SystemExit(f"Invalid SHA-256 digest in {filename}.sha256: {digest}")
+              return digest
+
+          replacements = {
+              "{{VERSION}}": version,
+              "{{TAG}}": tag,
+              "{{SHA256_AARCH64_APPLE_DARWIN}}": read_sha(f"git-weld-aarch64-apple-darwin-{tag}.tgz"),
+              "{{SHA256_X86_64_APPLE_DARWIN}}": read_sha(f"git-weld-x86_64-apple-darwin-{tag}.tgz"),
+              "{{SHA256_AARCH64_UNKNOWN_LINUX_MUSL}}": read_sha(f"git-weld-aarch64-unknown-linux-musl-{tag}.tgz"),
+              "{{SHA256_X86_64_UNKNOWN_LINUX_MUSL}}": read_sha(f"git-weld-x86_64-unknown-linux-musl-{tag}.tgz"),
+          }
+
+          template = pathlib.Path("packaging/homebrew/git-weld.rb.tmpl").read_text()
+          for key, value in replacements.items():
+              template = template.replace(key, value)
+          if "{{" in template or "}}" in template:
+              raise SystemExit("Unreplaced placeholder left in rendered Homebrew formula")
+
+          out = pathlib.Path("rendered/git-weld.rb")
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_text(template)
+          PY
+
+      - name: Check Homebrew tap credentials
+        id: auth
+        env:
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${HOMEBREW_TAP_DEPLOY_KEY}" ]]; then
+            echo "mode=deploy_key" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${HOMEBREW_TAP_TOKEN}" ]]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping giripriyadarshan/homebrew-tap update because neither HOMEBREW_TAP_DEPLOY_KEY nor HOMEBREW_TAP_TOKEN is set."
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit and push formula update
+        if: steps.auth.outputs.mode != 'skip'
+        env:
+          AUTH_MODE: ${{ steps.auth.outputs.mode }}
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${AUTH_MODE}" == "deploy_key" ]]; then
+            printf '%s\n' "${HOMEBREW_TAP_DEPLOY_KEY}" > "$RUNNER_TEMP/deploy_key"
+            chmod 600 "$RUNNER_TEMP/deploy_key"
+            export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+            git clone git@github.com:giripriyadarshan/homebrew-tap.git tap
+          else
+            git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/giripriyadarshan/homebrew-tap.git" tap
+          fi
+          mkdir -p tap/Formula
+          cp rendered/git-weld.rb tap/Formula/git-weld.rb
+          cd tap
+          git config user.name "git-weld-release-bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/git-weld.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew formula is already up to date for ${GITHUB_REF_NAME}."
+            exit 0
+          fi
+          git commit -m "chore(formula): update git-weld to ${GITHUB_REF_NAME}"
+          git push origin main
+
+  update-scoop:
+    name: Update Scoop Bucket
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download packaged release assets
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Render and validate Scoop manifest
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag.removeprefix("v")
+          assets = pathlib.Path("release-assets")
+
+          def read_sha(filename):
+              digest = (assets / f"{filename}.sha256").read_text().strip().split()[0].lower()
+              if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                  raise SystemExit(f"Invalid SHA-256 digest in {filename}.sha256: {digest}")
+              return digest
+
+          replacements = {
+              "{{VERSION}}": version,
+              "{{TAG}}": tag,
+              "{{SHA256_X86_64_PC_WINDOWS_MSVC}}": read_sha(f"git-weld-x86_64-pc-windows-msvc-{tag}.zip"),
+              "{{SHA256_AARCH64_PC_WINDOWS_MSVC}}": read_sha(f"git-weld-aarch64-pc-windows-msvc-{tag}.zip"),
+          }
+
+          template = pathlib.Path("packaging/scoop/git-weld.json.tmpl").read_text()
+          for key, value in replacements.items():
+              template = template.replace(key, value)
+          if "{{" in template or "}}" in template:
+              raise SystemExit("Unreplaced placeholder left in rendered Scoop manifest")
+
+          parsed = json.loads(template)
+          if parsed["version"] != version:
+              raise SystemExit(f"Expected Scoop version {version}, got {parsed['version']}")
+
+          out = pathlib.Path("rendered/git-weld.json")
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_text(template)
+          PY
+
+      - name: Check Scoop bucket credentials
+        id: auth
+        env:
+          SCOOP_BUCKET_DEPLOY_KEY: ${{ secrets.SCOOP_BUCKET_DEPLOY_KEY }}
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${SCOOP_BUCKET_DEPLOY_KEY}" ]]; then
+            echo "mode=deploy_key" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${SCOOP_BUCKET_TOKEN}" ]]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping giripriyadarshan/scoop-bucket update because neither SCOOP_BUCKET_DEPLOY_KEY nor SCOOP_BUCKET_TOKEN is set."
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit and push manifest update
+        if: steps.auth.outputs.mode != 'skip'
+        env:
+          AUTH_MODE: ${{ steps.auth.outputs.mode }}
+          SCOOP_BUCKET_DEPLOY_KEY: ${{ secrets.SCOOP_BUCKET_DEPLOY_KEY }}
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${AUTH_MODE}" == "deploy_key" ]]; then
+            printf '%s\n' "${SCOOP_BUCKET_DEPLOY_KEY}" > "$RUNNER_TEMP/deploy_key"
+            chmod 600 "$RUNNER_TEMP/deploy_key"
+            export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+            git clone git@github.com:giripriyadarshan/scoop-bucket.git scoop-bucket
+          else
+            git clone "https://x-access-token:${SCOOP_BUCKET_TOKEN}@github.com/giripriyadarshan/scoop-bucket.git" scoop-bucket
+          fi
+          mkdir -p scoop-bucket/bucket
+          cp rendered/git-weld.json scoop-bucket/bucket/git-weld.json
+          cd scoop-bucket
+          git config user.name "git-weld-release-bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add bucket/git-weld.json
+          if git diff --cached --quiet; then
+            echo "Scoop manifest is already up to date for ${GITHUB_REF_NAME}."
+            exit 0
+          fi
+          git commit -m "chore(scoop): update git-weld to ${GITHUB_REF_NAME}"
+          git push origin main
+
+  publish-apt-repo:
+    name: Publish Signed APT Repo to giripriyadarshan/apt-repo
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check APT repo credentials
+        id: secret
+        env:
+          APT_REPO_DEPLOY_KEY: ${{ secrets.APT_REPO_DEPLOY_KEY }}
+          PACKAGE_SIGNING_GPG_PRIVATE_KEY: ${{ secrets.PACKAGE_SIGNING_GPG_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${APT_REPO_DEPLOY_KEY}" ]] || [[ -z "${PACKAGE_SIGNING_GPG_PRIVATE_KEY}" ]]; then
+            echo "::notice::Skipping giripriyadarshan/apt-repo publish because APT_REPO_DEPLOY_KEY or PACKAGE_SIGNING_GPG_PRIVATE_KEY is not set."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download Linux packages
+        if: steps.secret.outputs.present == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: release-linux-packages
+          path: packages
+
+      - name: Install dpkg-dev, apt-utils, and gnupg
+        if: steps.secret.outputs.present == 'true'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils gnupg
+
+      - name: Sign and publish .deb packages to giripriyadarshan/apt-repo
+        if: steps.secret.outputs.present == 'true'
+        env:
+          APT_REPO_DEPLOY_KEY: ${{ secrets.APT_REPO_DEPLOY_KEY }}
+          PACKAGE_SIGNING_GPG_PRIVATE_KEY: ${{ secrets.PACKAGE_SIGNING_GPG_PRIVATE_KEY }}
+          TAG_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -p "$GNUPGHOME"
+          chmod 700 "$GNUPGHOME"
+          printf '%s\n' "${PACKAGE_SIGNING_GPG_PRIVATE_KEY}" | gpg --batch --import
+          GPG_FPR="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
+
+          printf '%s\n' "${APT_REPO_DEPLOY_KEY}" > "$RUNNER_TEMP/deploy_key"
+          chmod 600 "$RUNNER_TEMP/deploy_key"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+
+          git clone git@github.com:giripriyadarshan/apt-repo.git apt-repo
+          cd apt-repo
+          touch .nojekyll
+          gpg --armor --export "$GPG_FPR" > public.gpg
+
+          existing_origin="Grafr"
+          existing_label="Grafr"
+          if [[ -f dists/stable/Release ]]; then
+            parsed_origin="$(awk -F': ' '/^Origin: /{print $2; exit}' dists/stable/Release || true)"
+            parsed_label="$(awk -F': ' '/^Label: /{print $2; exit}' dists/stable/Release || true)"
+            if [[ -n "${parsed_origin}" ]]; then
+              existing_origin="${parsed_origin}"
+            fi
+            if [[ -n "${parsed_label}" ]]; then
+              existing_label="${parsed_label}"
+            fi
+          fi
+
+          mkdir -p pool/main/g/git-weld dists/stable/main/binary-amd64 dists/stable/main/binary-arm64
+          cp ../packages/git-weld_*.deb pool/main/g/git-weld/
+
+          dpkg-scanpackages --multiversion --arch amd64 pool/ > dists/stable/main/binary-amd64/Packages
+          gzip -k -9 -f dists/stable/main/binary-amd64/Packages
+          dpkg-scanpackages --multiversion --arch arm64 pool/ > dists/stable/main/binary-arm64/Packages
+          gzip -k -9 -f dists/stable/main/binary-arm64/Packages
+
+          rm -f dists/stable/Release dists/stable/Release.gpg dists/stable/InRelease
+          apt-ftparchive \
+            -o APT::FTPArchive::Release::Origin="${existing_origin}" \
+            -o APT::FTPArchive::Release::Label="${existing_label}" \
+            -o APT::FTPArchive::Release::Suite="stable" \
+            -o APT::FTPArchive::Release::Codename="stable" \
+            -o APT::FTPArchive::Release::Architectures="amd64 arm64" \
+            -o APT::FTPArchive::Release::Components="main" \
+            release dists/stable > "$RUNNER_TEMP/Release"
+          mv "$RUNNER_TEMP/Release" dists/stable/Release
+
+          gpg --batch --yes --default-key "$GPG_FPR" --armor --detach-sign -o dists/stable/Release.gpg dists/stable/Release
+          gpg --batch --yes --default-key "$GPG_FPR" --clearsign -o dists/stable/InRelease dists/stable/Release
+
+          git config user.name "git-weld-release-bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(apt): release git-weld ${TAG_NAME}"
+            git push origin main
+          fi
+
+  publish-rpm-repo:
+    name: Publish Signed RPM Repo to giripriyadarshan/rpm-repo
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check RPM repo credentials
+        id: secret
+        env:
+          RPM_REPO_DEPLOY_KEY: ${{ secrets.RPM_REPO_DEPLOY_KEY }}
+          PACKAGE_SIGNING_GPG_PRIVATE_KEY: ${{ secrets.PACKAGE_SIGNING_GPG_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${RPM_REPO_DEPLOY_KEY}" ]] || [[ -z "${PACKAGE_SIGNING_GPG_PRIVATE_KEY}" ]]; then
+            echo "::notice::Skipping giripriyadarshan/rpm-repo publish because RPM_REPO_DEPLOY_KEY or PACKAGE_SIGNING_GPG_PRIVATE_KEY is not set."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download Linux packages
+        if: steps.secret.outputs.present == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: release-linux-packages
+          path: packages
+
+      - name: Install createrepo-c and gnupg
+        if: steps.secret.outputs.present == 'true'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends createrepo-c gnupg
+
+      - name: Sign and publish .rpm packages to giripriyadarshan/rpm-repo
+        if: steps.secret.outputs.present == 'true'
+        env:
+          RPM_REPO_DEPLOY_KEY: ${{ secrets.RPM_REPO_DEPLOY_KEY }}
+          PACKAGE_SIGNING_GPG_PRIVATE_KEY: ${{ secrets.PACKAGE_SIGNING_GPG_PRIVATE_KEY }}
+          TAG_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -p "$GNUPGHOME"
+          chmod 700 "$GNUPGHOME"
+          printf '%s\n' "${PACKAGE_SIGNING_GPG_PRIVATE_KEY}" | gpg --batch --import
+          GPG_FPR="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
+
+          printf '%s\n' "${RPM_REPO_DEPLOY_KEY}" > "$RUNNER_TEMP/deploy_key"
+          chmod 600 "$RUNNER_TEMP/deploy_key"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+
+          git clone git@github.com:giripriyadarshan/rpm-repo.git rpm-repo
+          cd rpm-repo
+          touch .nojekyll
+          gpg --armor --export "$GPG_FPR" > public.gpg
+          cat > git-weld.repo <<'EOF'
+          [git-weld]
+          name=git-weld Repository
+          baseurl=https://giripriyadarshan.github.io/rpm-repo/$basearch
+          enabled=1
+          gpgcheck=1
+          repo_gpgcheck=1
+          gpgkey=https://giripriyadarshan.github.io/rpm-repo/public.gpg
+          EOF
+
+          mkdir -p x86_64 aarch64
+          cp ../packages/git-weld-*x86_64.rpm x86_64/
+          cp ../packages/git-weld-*aarch64.rpm aarch64/
+
+          createrepo_c --update x86_64
+          createrepo_c --update aarch64
+          gpg --batch --yes --default-key "$GPG_FPR" --detach-sign --armor -o x86_64/repodata/repomd.xml.asc x86_64/repodata/repomd.xml
+          gpg --batch --yes --default-key "$GPG_FPR" --detach-sign --armor -o aarch64/repodata/repomd.xml.asc aarch64/repodata/repomd.xml
+
+          git config user.name "git-weld-release-bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(rpm): release git-weld ${TAG_NAME}"
+            git push origin main
+          fi
+
+  publish-arch-repo:
+    name: Publish Signed Arch Pacman Repo and PKGBUILD to giripriyadarshan/arch-repo
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download packaged release assets
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Render and validate PKGBUILD
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag.removeprefix("v")
+          assets = pathlib.Path("release-assets")
+
+          def read_sha(filename):
+              digest = (assets / f"{filename}.sha256").read_text().strip().split()[0].lower()
+              if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                  raise SystemExit(f"Invalid SHA-256 digest in {filename}.sha256: {digest}")
+              return digest
+
+          replacements = {
+              "{{VERSION}}": version,
+              "{{TAG}}": tag,
+              "{{SHA256_X86_64_UNKNOWN_LINUX_GNU}}": read_sha(f"git-weld-x86_64-unknown-linux-gnu-{tag}.tgz"),
+              "{{SHA256_AARCH64_UNKNOWN_LINUX_GNU}}": read_sha(f"git-weld-aarch64-unknown-linux-gnu-{tag}.tgz"),
+          }
+
+          template = pathlib.Path("packaging/arch/PKGBUILD.tmpl").read_text()
+          for key, value in replacements.items():
+              template = template.replace(key, value)
+          if "{{" in template or "}}" in template:
+              raise SystemExit("Unreplaced placeholder left in rendered PKGBUILD")
+
+          out = pathlib.Path("rendered/PKGBUILD")
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_text(template)
+          PY
+          bash -n rendered/PKGBUILD
+
+      - name: Check Arch repo credentials
+        id: secret
+        env:
+          ARCH_REPO_DEPLOY_KEY: ${{ secrets.ARCH_REPO_DEPLOY_KEY }}
+          PACKAGE_SIGNING_GPG_PRIVATE_KEY: ${{ secrets.PACKAGE_SIGNING_GPG_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${ARCH_REPO_DEPLOY_KEY}" ]] || [[ -z "${PACKAGE_SIGNING_GPG_PRIVATE_KEY}" ]]; then
+            echo "::notice::Skipping giripriyadarshan/arch-repo publish because ARCH_REPO_DEPLOY_KEY or PACKAGE_SIGNING_GPG_PRIVATE_KEY is not set."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Sign and publish Arch packages and PKGBUILD to giripriyadarshan/arch-repo
+        if: steps.secret.outputs.present == 'true'
+        env:
+          ARCH_REPO_DEPLOY_KEY: ${{ secrets.ARCH_REPO_DEPLOY_KEY }}
+          PACKAGE_SIGNING_GPG_PRIVATE_KEY: ${{ secrets.PACKAGE_SIGNING_GPG_PRIVATE_KEY }}
+          TAG_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${TAG_NAME#v}"
+          mapfile -t X86_PKGS < <(find release-assets -maxdepth 1 -type f -name "git-weld-${VERSION}-*-x86_64.pkg.tar.zst" | sort)
+          mapfile -t ARM_PKGS < <(find release-assets -maxdepth 1 -type f -name "git-weld-${VERSION}-*-aarch64.pkg.tar.zst" | sort)
+          if [[ "${#X86_PKGS[@]}" -ne 1 ]] || [[ "${#ARM_PKGS[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly one x86_64 and one aarch64 Arch package for version ${VERSION} (found x86_64=${#X86_PKGS[@]}, aarch64=${#ARM_PKGS[@]})."
+            exit 1
+          fi
+          PKG_X86_64_NAME="$(basename "${X86_PKGS[0]}")"
+          PKG_AARCH64_NAME="$(basename "${ARM_PKGS[0]}")"
+
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -p "$GNUPGHOME"
+          chmod 700 "$GNUPGHOME"
+          printf '%s\n' "${PACKAGE_SIGNING_GPG_PRIVATE_KEY}" | gpg --batch --import
+          GPG_FPR="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
+
+          printf '%s\n' "${ARCH_REPO_DEPLOY_KEY}" > "$RUNNER_TEMP/deploy_key"
+          chmod 600 "$RUNNER_TEMP/deploy_key"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+
+          git clone git@github.com:giripriyadarshan/arch-repo.git arch-repo
+          cd arch-repo
+          touch .nojekyll
+          gpg --armor --export "$GPG_FPR" > public.gpg
+          mkdir -p x86_64 aarch64
+          cp "../release-assets/${PKG_X86_64_NAME}" "x86_64/${PKG_X86_64_NAME}"
+          cp "../release-assets/${PKG_AARCH64_NAME}" "aarch64/${PKG_AARCH64_NAME}"
+
+          for pkg in "x86_64/${PKG_X86_64_NAME}" "aarch64/${PKG_AARCH64_NAME}"; do
+            rm -f "${pkg}.sig"
+            gpg --batch --yes --default-key "$GPG_FPR" --detach-sign -o "${pkg}.sig" "$pkg"
+          done
+
+          # Pass only the newly built package filenames to repo-add so lexicographical
+          # glob ordering can never downgrade existing database entries.
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e PKG_X86_64_NAME="${PKG_X86_64_NAME}" \
+            -e PKG_AARCH64_NAME="${PKG_AARCH64_NAME}" \
+            -v "$PWD:/repo" -w /repo archlinux:latest bash -c '
+            set -euo pipefail
+            repo-add /repo/x86_64/git-weld.db.tar.gz "/repo/x86_64/${PKG_X86_64_NAME}"
+            repo-add /repo/aarch64/git-weld.db.tar.gz "/repo/aarch64/${PKG_AARCH64_NAME}"
+            if [[ -f /repo/x86_64/grafr.db.tar.gz ]]; then
+              repo-add /repo/x86_64/grafr.db.tar.gz "/repo/x86_64/${PKG_X86_64_NAME}"
+            fi
+            if [[ -f /repo/aarch64/grafr.db.tar.gz ]]; then
+              repo-add /repo/aarch64/grafr.db.tar.gz "/repo/aarch64/${PKG_AARCH64_NAME}"
+            fi
+          '
+
+          for archdir in x86_64 aarch64; do
+            rm -f "$archdir"/*.old "$archdir"/*.old.sig
+            for dbname in git-weld grafr; do
+              if [[ -f "$archdir/${dbname}.db.tar.gz" ]]; then
+                rm -f "$archdir/${dbname}.db" "$archdir/${dbname}.files"
+                cp "$archdir/${dbname}.db.tar.gz" "$archdir/${dbname}.db"
+                cp "$archdir/${dbname}.files.tar.gz" "$archdir/${dbname}.files"
+                for dbfile in "$archdir/${dbname}.db.tar.gz" "$archdir/${dbname}.db" "$archdir/${dbname}.files.tar.gz" "$archdir/${dbname}.files"; do
+                  rm -f "${dbfile}.sig"
+                  gpg --batch --yes --default-key "$GPG_FPR" --detach-sign -o "${dbfile}.sig" "$dbfile"
+                done
+              fi
+            done
+          done
+
+          mkdir -p pkgbuilds/git-weld-bin
+          cp ../rendered/PKGBUILD pkgbuilds/git-weld-bin/PKGBUILD
+
+          git config user.name "git-weld-release-bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(arch): release git-weld ${TAG_NAME}"
+            git push origin main
           fi
 
   publish:

@@ -103,7 +103,7 @@ impl Cache {
     }
 
     fn stats_at(&self, path: &Path, now: u64) -> Option<CacheStats> {
-        let cutoff = i64::try_from(now.saturating_sub(TTL_SECONDS)).unwrap_or(0);
+        let cutoff = expiry_cutoff(now);
         let total_i64: i64 = self
             .connection
             .query_row("SELECT COUNT(*) FROM decisions", [], |row| row.get(0))
@@ -131,7 +131,7 @@ impl Cache {
     }
 
     fn prune_at(&self, now: u64) -> Option<usize> {
-        let cutoff = i64::try_from(now.saturating_sub(TTL_SECONDS)).unwrap_or(0);
+        let cutoff = expiry_cutoff(now);
         self.connection
             .execute(
                 "DELETE FROM decisions WHERE created_at <= ?1",
@@ -154,7 +154,7 @@ impl Cache {
             .ok()?;
         let (action, confidence, reason, created_at) = row?;
         let created_at = u64::try_from(created_at).ok()?;
-        if now.saturating_sub(created_at) >= TTL_SECONDS {
+        if is_expired(created_at, now) {
             return None;
         }
         let action = action.parse::<MergeAction>().ok()?;
@@ -163,7 +163,7 @@ impl Cache {
     }
 
     fn put_at(&self, key: &[u8; 32], decision: &Decision, now: u64) {
-        let cutoff = i64::try_from(now.saturating_sub(TTL_SECONDS)).unwrap_or(0);
+        let cutoff = expiry_cutoff(now);
         let _ = self.connection.execute(
             "DELETE FROM decisions WHERE created_at <= ?1",
             params![cutoff],
@@ -212,59 +212,75 @@ pub fn locate(work_dir: &Path) -> Option<PathBuf> {
 pub(crate) fn chunk_key(provider_key: &str, state: &SemanticState, chunk_index: usize) -> [u8; 32] {
     let chunk = &state.chunks[chunk_index];
     let mut hasher = Sha256::new();
-    write_bytes(&mut hasher, b'V', CACHE_KEY_VERSION);
-    write_str(&mut hasher, b'P', provider_key);
-    write_str(&mut hasher, b'L', &state.language.to_string());
+    let mut sink = |bytes: &[u8]| hasher.update(bytes);
+    write_bytes(&mut sink, b'V', CACHE_KEY_VERSION);
+    write_str(&mut sink, b'P', provider_key);
+    write_str(&mut sink, b'L', &state.language.to_string());
     write_opt_str(
-        &mut hasher,
+        &mut sink,
         b'B',
         chunk.base.as_ref().map(|version| version.code.as_str()),
     );
     write_opt_str(
-        &mut hasher,
+        &mut sink,
         b'O',
         chunk.ours.as_ref().map(|version| version.code.as_str()),
     );
     write_opt_str(
-        &mut hasher,
+        &mut sink,
         b'T',
         chunk.theirs.as_ref().map(|version| version.code.as_str()),
     );
 
     let signatures: Vec<_> = state.signatures_for_chunk(chunk_index).collect();
-    write_len(&mut hasher, b'S', signatures.len());
+    write_len(&mut sink, b'S', signatures.len());
     for signature in signatures {
-        write_str(&mut hasher, b'I', &signature.item);
-        write_opt_str(&mut hasher, b'U', signature.signature.as_deref());
-        write_opt_str(&mut hasher, b'b', signature.base.as_deref());
-        write_opt_str(&mut hasher, b'o', signature.ours.as_deref());
-        write_opt_str(&mut hasher, b't', signature.theirs.as_deref());
+        write_str(&mut sink, b'I', &signature.item);
+        write_opt_str(&mut sink, b'U', signature.signature.as_deref());
+        write_opt_str(&mut sink, b'b', signature.base.as_deref());
+        write_opt_str(&mut sink, b'o', signature.ours.as_deref());
+        write_opt_str(&mut sink, b't', signature.theirs.as_deref());
     }
 
     hasher.finalize().into()
 }
 
-fn write_len(hasher: &mut Sha256, tag: u8, len: usize) {
-    hasher.update([tag]);
-    hasher.update((len as u64).to_le_bytes());
+const fn is_expired(created_at: u64, now: u64) -> bool {
+    now.saturating_sub(created_at) >= TTL_SECONDS
 }
 
-fn write_bytes(hasher: &mut Sha256, tag: u8, bytes: &[u8]) {
-    write_len(hasher, tag, bytes.len());
-    hasher.update(bytes);
+fn expiry_cutoff(now: u64) -> i64 {
+    match now.checked_sub(TTL_SECONDS) {
+        Some(cutoff) => i64::try_from(cutoff).unwrap_or(i64::MAX),
+        None => -1,
+    }
 }
 
-fn write_str(hasher: &mut Sha256, tag: u8, text: &str) {
-    write_bytes(hasher, tag, text.as_bytes());
+fn write_len(sink: &mut impl FnMut(&[u8]), tag: u8, len: usize) {
+    sink(&[tag]);
+    sink(&(len as u64).to_le_bytes());
 }
 
-fn write_opt_str(hasher: &mut Sha256, tag: u8, text: Option<&str>) {
-    match text {
-        Some(text) => {
-            hasher.update([tag, 1]);
-            write_bytes(hasher, tag, text.as_bytes());
+fn write_bytes(sink: &mut impl FnMut(&[u8]), tag: u8, bytes: &[u8]) {
+    write_len(sink, tag, bytes.len());
+    sink(bytes);
+}
+
+fn write_str(sink: &mut impl FnMut(&[u8]), tag: u8, text: &str) {
+    write_bytes(sink, tag, text.as_bytes());
+}
+
+fn write_opt_str(sink: &mut impl FnMut(&[u8]), tag: u8, text: Option<&str>) {
+    write_opt_bytes(sink, tag, text.map(str::as_bytes));
+}
+
+fn write_opt_bytes(sink: &mut impl FnMut(&[u8]), tag: u8, bytes: Option<&[u8]>) {
+    match bytes {
+        Some(bytes) => {
+            sink(&[tag, 1]);
+            write_bytes(sink, tag, bytes);
         }
-        None => hasher.update([tag, 0]),
+        None => sink(&[tag, 0]),
     }
 }
 
@@ -413,6 +429,24 @@ mod tests {
     }
 
     #[test]
+    fn keeps_epoch_entry_active_when_now_is_below_ttl() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("git-weld/cache");
+        let cache = Cache::open(&db_path).unwrap();
+        let state = sample_state("src/lib.rs", 0, "fn alpha() { 10 }", "fn alpha() { 20 }");
+        let key = chunk_key("jev:jev-latest:v1", &state, 0);
+        let decision = Decision::new(MergeAction::TakeOurs, Confidence::new(0.98).unwrap(), "ok");
+
+        cache.put_at(&key, &decision, 0);
+        let now = TTL_SECONDS - 1;
+        assert_eq!(cache.get_at(&key, now), Some(decision));
+        let stats = cache.stats_at(&db_path, now).unwrap();
+        assert_eq!(stats.active_entries, 1);
+        assert_eq!(stats.expired_entries, 0);
+        assert_eq!(cache.prune_at(now), Some(0));
+    }
+
+    #[test]
     fn corrupt_or_unwritable_cache_returns_none() {
         let dir = tempdir().unwrap();
         let bad_path = dir.path().join("not-sqlite");
@@ -420,5 +454,111 @@ mod tests {
 
         assert!(Cache::open(&bad_path).is_none());
         assert!(locate(dir.path()).is_none());
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_cache_ttl_get_and_sql_cutoff_agree() {
+        let created_at: u64 = kani::any();
+        let now: u64 = kani::any();
+        kani::assume(created_at <= i64::MAX as u64 && now <= i64::MAX as u64);
+        assert_eq!(
+            is_expired(created_at, now),
+            (created_at as i64) <= expiry_cutoff(now)
+        );
+    }
+
+    struct FixedBuf {
+        data: [u8; 28],
+        len: usize,
+    }
+
+    impl FixedBuf {
+        fn new() -> Self {
+            Self {
+                data: [0u8; 28],
+                len: 0,
+            }
+        }
+
+        fn push(&mut self, bytes: &[u8]) {
+            for &byte in bytes {
+                self.data[self.len] = byte;
+                self.len += 1;
+            }
+        }
+    }
+
+    fn buf_eq(a: &FixedBuf, b: &FixedBuf) -> bool {
+        if a.len != b.len {
+            return false;
+        }
+        for i in 0..28 {
+            if i < a.len && a.data[i] != b.data[i] {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn opt_eq(a: Option<&[u8]>, b: Option<&[u8]>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(x), Some(y)) => {
+                if x.len() != y.len() {
+                    return false;
+                }
+                for i in 0..3 {
+                    if i < x.len() && x[i] != y[i] {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn symbolic_opt_bytes(buf: &mut [u8; 3]) -> Option<&[u8]> {
+        let present: bool = kani::any();
+        if !present {
+            return None;
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= 3);
+        *buf = kani::any();
+        Some(&buf[..len])
+    }
+
+    fn encode_pair(ours: Option<&[u8]>, theirs: Option<&[u8]>) -> FixedBuf {
+        let mut out = FixedBuf::new();
+        let mut sink = |bytes: &[u8]| out.push(bytes);
+        write_opt_bytes(&mut sink, b'O', ours);
+        write_opt_bytes(&mut sink, b'T', theirs);
+        out
+    }
+
+    #[kani::proof]
+    #[kani::unwind(30)]
+    fn prove_cache_key_framing_injective() {
+        let mut buf_a1 = [0u8; 3];
+        let mut buf_b1 = [0u8; 3];
+        let mut buf_a2 = [0u8; 3];
+        let mut buf_b2 = [0u8; 3];
+        let a1 = symbolic_opt_bytes(&mut buf_a1);
+        let b1 = symbolic_opt_bytes(&mut buf_b1);
+        let a2 = symbolic_opt_bytes(&mut buf_a2);
+        let b2 = symbolic_opt_bytes(&mut buf_b2);
+
+        let enc1 = encode_pair(a1, b1);
+        let enc2 = encode_pair(a2, b2);
+        assert_eq!(buf_eq(&enc1, &enc2), opt_eq(a1, a2) && opt_eq(b1, b2));
+        if !opt_eq(a1, b1) {
+            assert!(!buf_eq(&enc1, &encode_pair(b1, a1)));
+        }
     }
 }

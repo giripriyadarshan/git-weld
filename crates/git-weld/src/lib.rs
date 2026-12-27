@@ -1,5 +1,10 @@
 //! Semantic three-way Git merge driver library seam.
 //!
+//! # Stability
+//!
+//! `v0.1.0` stabilizes the CLI and Git merge driver contract while the Rust
+//! library API remains experimental and may change between minor releases.
+//!
 //! [`run_driver`] executes the complete merge pipeline for a single file:
 //! reading the three input [`Versions`], running [`LineMerge`] and
 //! [`SemanticMerge`], consulting the SQLite [`Cache`] and configured
@@ -7,6 +12,7 @@
 //! and appending the `.git-weld.log` decision log.
 
 pub mod cache;
+#[doc(hidden)]
 pub mod commands;
 pub mod eval;
 mod log;

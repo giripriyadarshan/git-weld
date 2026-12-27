@@ -128,9 +128,12 @@ pub struct InitArgs {
     /// Default confidence threshold baked into the local merge driver command
     #[arg(long, value_parser = parse_threshold)]
     pub threshold: Option<f64>,
-    /// Comma-separated file extensions for .gitattributes (e.g. rs,py,go,ts)
+    /// Comma-separated file extensions for attribute entries (e.g. rs,py,go,ts)
     #[arg(long)]
     pub extensions: Option<String>,
+    /// Write merge=git-weld entries to <git-common-dir>/info/attributes instead of .gitattributes
+    #[arg(long, conflicts_with = "no_gitattributes")]
+    pub local_attributes: bool,
     /// Do not update .gitattributes
     #[arg(long)]
     pub no_gitattributes: bool,
@@ -220,10 +223,18 @@ pub fn parse_timeout(value: &str) -> Result<Duration, String> {
         .trim()
         .parse()
         .map_err(|_| format!("`{value}` is not a number of seconds"))?;
+    validate_timeout_seconds(seconds).map_err(str::to_owned)
+}
+
+fn validate_timeout_seconds(seconds: f64) -> Result<Duration, &'static str> {
     if !(seconds > 0.0 && seconds <= 3600.0) {
-        return Err("the timeout must be more than 0 and at most 3600 seconds".to_owned());
+        return Err("the timeout must be more than 0 and at most 3600 seconds");
     }
-    Ok(Duration::from_secs_f64(seconds))
+    let duration = Duration::from_secs_f64(seconds);
+    if duration.is_zero() {
+        return Err("the timeout must be more than 0 and at most 3600 seconds");
+    }
+    Ok(duration)
 }
 
 pub fn parse_threshold(value: &str) -> Result<f64, String> {
@@ -231,8 +242,12 @@ pub fn parse_threshold(value: &str) -> Result<f64, String> {
         .trim()
         .parse()
         .map_err(|_| format!("`{value}` is not a valid threshold"))?;
+    validate_threshold_value(threshold).map_err(str::to_owned)
+}
+
+fn validate_threshold_value(threshold: f64) -> Result<f64, &'static str> {
     if !(threshold > 0.0 && threshold <= 1.0) {
-        return Err("the threshold must be more than 0 and at most 1".to_owned());
+        return Err("the threshold must be more than 0 and at most 1");
     }
     Ok(threshold)
 }
@@ -268,11 +283,11 @@ fn run_init(args: &InitArgs, work_dir: &Path, stdout: &mut dyn Write) -> Result<
     );
     if let Some(name) = &args.provider {
         ensure!(
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'),
-            "provider name `{name}` contains invalid characters"
+            provider::PROVIDERS
+                .iter()
+                .any(|known| name.eq_ignore_ascii_case(known)),
+            "unknown provider `{name}` (supported: {})",
+            provider::PROVIDERS.join(", ")
         );
         driver.push_str(&format!(" --provider {name}"));
     }
@@ -301,7 +316,11 @@ fn run_init(args: &InitArgs, work_dir: &Path, stdout: &mut dyn Write) -> Result<
 
     if !args.no_gitattributes {
         let extensions = parse_extensions(args.extensions.as_deref())?;
-        let attr_path = repo_root.join(".gitattributes");
+        let attr_path = if args.local_attributes {
+            common_dir.join("info/attributes")
+        } else {
+            repo_root.join(".gitattributes")
+        };
         let entries: Vec<String> = extensions
             .into_iter()
             .map(|ext| format!("*.{ext} merge=git-weld"))
@@ -393,6 +412,18 @@ fn run_doctor(
         }
     }
 
+    match find_on_path("git-weld", env) {
+        Some(path) => {
+            let _ = writeln!(stdout, "[ok] git-weld: {}", path.display());
+        }
+        None => {
+            let _ = writeln!(
+                stdout,
+                "[warn] git-weld: not found on PATH (ensure install directory is on PATH)"
+            );
+        }
+    }
+
     let top_level = git_stdout(work_dir, &["rev-parse", "--show-toplevel"]);
     match &top_level {
         Some(root) => {
@@ -416,9 +447,54 @@ fn run_doctor(
                 );
             }
         }
-        let attrs = fs::read_to_string(repo_root.join(".gitattributes")).unwrap_or_default();
-        if attrs.contains("merge=git-weld") {
+        match git_stdout(repo_root, &["config", "--get", "merge.git-weld.recursive"]) {
+            Some(value) if value == "binary" => {
+                let _ = writeln!(stdout, "[ok] merge recursive: binary");
+            }
+            Some(value) => {
+                let _ = writeln!(
+                    stdout,
+                    "[warn] merge recursive: `{value}` (expected `binary`; run `git-weld init`)"
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    stdout,
+                    "[warn] merge recursive: not configured (expected `binary`; run `git-weld init`)"
+                );
+            }
+        }
+        let tracked_attrs = has_merge_driver_attr(
+            &fs::read_to_string(repo_root.join(".gitattributes")).unwrap_or_default(),
+        );
+        let local_path = git_stdout(repo_root, &["rev-parse", "--git-common-dir"])
+            .map(|raw| repo_root.join(raw).join("info/attributes"));
+        let local_attrs = local_path.as_ref().is_some_and(|path| {
+            has_merge_driver_attr(&fs::read_to_string(path).unwrap_or_default())
+        });
+        if tracked_attrs && local_attrs {
+            let local_display = local_path.as_ref().map_or_else(
+                || "info/attributes".to_owned(),
+                |path| path.display().to_string(),
+            );
+            let _ = writeln!(
+                stdout,
+                "[ok] attributes: merge=git-weld entry present in .gitattributes and {local_display}"
+            );
+        } else if tracked_attrs {
             let _ = writeln!(stdout, "[ok] .gitattributes: merge=git-weld entry present");
+        } else if let Some(local) = local_path.as_ref().filter(|_| local_attrs) {
+            let _ = writeln!(
+                stdout,
+                "[ok] local attributes: merge=git-weld entry present in {}",
+                local.display()
+            );
+        } else if let Some(local) = local_path.as_ref() {
+            let _ = writeln!(
+                stdout,
+                "[warn] attributes: no merge=git-weld entry found in .gitattributes or {}",
+                local.display()
+            );
         } else {
             let _ = writeln!(
                 stdout,
@@ -576,6 +652,71 @@ fn run_eval(
     Ok(ExitCode::SUCCESS)
 }
 
+fn has_merge_driver_attr(content: &str) -> bool {
+    content.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.starts_with('#')
+            && trimmed
+                .split_whitespace()
+                .any(|token| token == "merge=git-weld")
+    })
+}
+
+fn find_on_path(binary: &str, env: provider::Env<'_>) -> Option<PathBuf> {
+    let path_var = env("PATH")?;
+    if path_var.trim().is_empty() {
+        return None;
+    }
+    #[cfg(windows)]
+    let suffixes: Vec<String> = env("PATHEXT")
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| {
+            value
+                .split(';')
+                .filter(|ext| !ext.trim().is_empty())
+                .map(|ext| ext.trim().to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_else(|| vec![".exe".to_owned(), ".cmd".to_owned(), ".bat".to_owned()]);
+
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let candidate = dir.join(binary);
+            if fs::metadata(&candidate)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            {
+                return Some(candidate);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let plain = dir.join(binary);
+            if fs::metadata(&plain).is_ok_and(|meta| meta.is_file()) {
+                return Some(plain);
+            }
+            for suffix in &suffixes {
+                let candidate = dir.join(format!("{binary}{suffix}"));
+                if fs::metadata(&candidate).is_ok_and(|meta| meta.is_file()) {
+                    return Some(candidate);
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let candidate = dir.join(binary);
+            if fs::metadata(&candidate).is_ok_and(|meta| meta.is_file()) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
         .current_dir(dir)
@@ -604,4 +745,287 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<()> {
         bail!("git {} failed: {}", args.join(" "), stderr.trim());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use tempfile::tempdir;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        command: Subcommand,
+    }
+
+    fn init_temp_repo(repo: &Path) {
+        run_git(
+            repo,
+            &["init", "--quiet", "--initial-branch=main", "--template="],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn parse_timeout_rejects_zero_subnanosecond_and_non_finite_values() {
+        assert!(parse_timeout("1e-12").is_err());
+        assert!(parse_timeout("0").is_err());
+        assert!(parse_timeout("NaN").is_err());
+        assert_eq!(parse_timeout("0.001"), Ok(Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn init_rejects_unknown_provider_and_lists_supported_names() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        init_temp_repo(repo);
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let err = run(
+            Subcommand::Init(InitArgs {
+                provider: Some("unknown-backend".to_owned()),
+                threshold: None,
+                extensions: None,
+                local_attributes: false,
+                no_gitattributes: false,
+                no_exclude: false,
+            }),
+            &|_| None,
+            repo,
+            &mut stdout,
+            &mut stderr,
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("unknown provider `unknown-backend`"),
+            "{message}"
+        );
+        for known in provider::PROVIDERS {
+            assert!(message.contains(known), "missing {known} in {message}");
+        }
+        assert!(
+            git_stdout(
+                repo,
+                &["config", "--local", "--get", "merge.git-weld.driver"]
+            )
+            .is_none()
+        );
+
+        let ok = run(
+            Subcommand::Init(InitArgs {
+                provider: Some("Gemini".to_owned()),
+                threshold: None,
+                extensions: None,
+                local_attributes: false,
+                no_gitattributes: true,
+                no_exclude: true,
+            }),
+            &|_| None,
+            repo,
+            &mut stdout,
+            &mut stderr,
+        )
+        .unwrap();
+        assert_eq!(ok, ExitCode::SUCCESS);
+        let driver = git_stdout(
+            repo,
+            &["config", "--local", "--get", "merge.git-weld.driver"],
+        )
+        .unwrap();
+        assert!(driver.contains("--provider Gemini"), "{driver}");
+    }
+
+    #[test]
+    fn init_local_attributes_conflicts_with_no_gitattributes() {
+        let parsed = TestCli::try_parse_from([
+            "git-weld",
+            "init",
+            "--local-attributes",
+            "--no-gitattributes",
+        ]);
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn init_local_attributes_creates_info_dir_and_is_idempotent() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        init_temp_repo(repo);
+
+        let common_dir = repo.join(git_stdout(repo, &["rev-parse", "--git-common-dir"]).unwrap());
+        let info_dir = common_dir.join("info");
+        if info_dir.exists() {
+            fs::remove_dir_all(&info_dir).unwrap();
+        }
+        let local_attrs = info_dir.join("attributes");
+        let make_args = || InitArgs {
+            provider: None,
+            threshold: None,
+            extensions: Some("rs,py".to_owned()),
+            local_attributes: true,
+            no_gitattributes: false,
+            no_exclude: true,
+        };
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let first = run(
+            Subcommand::Init(make_args()),
+            &|_| None,
+            repo,
+            &mut stdout,
+            &mut stderr,
+        )
+        .unwrap();
+        assert_eq!(first, ExitCode::SUCCESS);
+        assert!(!repo.join(".gitattributes").exists());
+        let content_once = fs::read_to_string(&local_attrs).unwrap();
+        assert_eq!(content_once, "*.rs merge=git-weld\n*.py merge=git-weld\n");
+
+        let mut second_stdout = Vec::new();
+        let second = run(
+            Subcommand::Init(make_args()),
+            &|_| None,
+            repo,
+            &mut second_stdout,
+            &mut stderr,
+        )
+        .unwrap();
+        assert_eq!(second, ExitCode::SUCCESS);
+        assert_eq!(fs::read_to_string(&local_attrs).unwrap(), content_once);
+        assert!(
+            String::from_utf8(second_stdout)
+                .unwrap()
+                .contains("(0 added)")
+        );
+    }
+
+    #[test]
+    fn doctor_checks_info_attributes_recursive_and_path() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        init_temp_repo(repo);
+        let common_dir = repo.join(git_stdout(repo, &["rev-parse", "--git-common-dir"]).unwrap());
+        let info_attrs = common_dir.join("info/attributes");
+        fs::create_dir_all(info_attrs.parent().unwrap()).unwrap();
+        fs::write(&info_attrs, "# *.rs merge=git-weld\n").unwrap();
+
+        let run_doc = |path_env: Option<String>| {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = run(
+                Subcommand::Doctor(DoctorArgs {
+                    provider: provider::MANUAL.to_owned(),
+                    timeout: Duration::from_secs(5),
+                    live: false,
+                }),
+                &|key| (key == "PATH").then(|| path_env.clone()).flatten(),
+                repo,
+                &mut stdout,
+                &mut stderr,
+            )
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            String::from_utf8(stdout).unwrap()
+        };
+
+        // Missing recursive, commented-only info/attributes, and missing PATH entry warn.
+        let warn_out = run_doc(Some(String::new()));
+        assert!(
+            warn_out.contains("[warn] git-weld: not found on PATH"),
+            "{warn_out}"
+        );
+        assert!(
+            warn_out.contains("[warn] merge recursive: not configured"),
+            "{warn_out}"
+        );
+        assert!(
+            warn_out.contains("[warn] attributes: no merge=git-weld entry found"),
+            "{warn_out}"
+        );
+
+        // Non-binary recursive warns; active info/attributes passes.
+        run_git(
+            repo,
+            &["config", "--local", "merge.git-weld.recursive", "text"],
+        )
+        .unwrap();
+        fs::write(&info_attrs, "*.rs merge=git-weld\n").unwrap();
+        let non_binary_out = run_doc(Some(String::new()));
+        assert!(
+            non_binary_out.contains("[warn] merge recursive: `text`"),
+            "{non_binary_out}"
+        );
+        assert!(
+            non_binary_out.contains("[ok] local attributes: merge=git-weld entry present"),
+            "{non_binary_out}"
+        );
+
+        // Binary recursive passes; executable git-weld on PATH passes.
+        run_git(
+            repo,
+            &["config", "--local", "merge.git-weld.recursive", "binary"],
+        )
+        .unwrap();
+        let bin_dir = tempdir().unwrap();
+        #[cfg(windows)]
+        let fake_bin = bin_dir.path().join("git-weld.exe");
+        #[cfg(not(windows))]
+        let fake_bin = bin_dir.path().join("git-weld");
+        fs::write(&fake_bin, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&fake_bin).unwrap().permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(&fake_bin, perms.clone()).unwrap();
+            let non_exec_out = run_doc(Some(bin_dir.path().to_string_lossy().into_owned()));
+            assert!(
+                non_exec_out.contains("[warn] git-weld: not found on PATH"),
+                "{non_exec_out}"
+            );
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_bin, perms).unwrap();
+        }
+        let ok_out = run_doc(Some(bin_dir.path().to_string_lossy().into_owned()));
+        assert!(ok_out.contains("[ok] git-weld:"), "{ok_out}");
+        assert!(ok_out.contains("[ok] merge recursive: binary"), "{ok_out}");
+        assert!(
+            ok_out.contains("[ok] local attributes: merge=git-weld entry present"),
+            "{ok_out}"
+        );
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_timeout_and_threshold_validation_never_panics() {
+        let value: f64 = kani::any();
+        match validate_timeout_seconds(value) {
+            Ok(duration) => {
+                assert!(value.is_finite() && value > 0.0 && value <= 3600.0);
+                assert!(!duration.is_zero() && duration <= Duration::from_secs(3600));
+            }
+            Err(_) => {
+                assert!(
+                    !(value > 0.0 && value <= 3600.0) || Duration::from_secs_f64(value).is_zero()
+                );
+            }
+        }
+        match validate_threshold_value(value) {
+            Ok(threshold) => {
+                assert!(value.is_finite() && value > 0.0 && value <= 1.0);
+                assert!(threshold == value);
+            }
+            Err(_) => {
+                assert!(!(value > 0.0 && value <= 1.0));
+            }
+        }
+    }
 }

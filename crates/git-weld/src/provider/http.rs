@@ -212,21 +212,60 @@ pub(super) fn trim_and_encode(
     max_bytes: usize,
     serialize: impl Fn(&SemanticState) -> Result<Vec<u8>, ProviderError>,
 ) -> Result<(Vec<u8>, bool), ProviderError> {
-    let body = serialize(state)?;
-    if body.len() <= max_bytes {
+    let priorities: Vec<u8> = state.signatures.iter().map(signature_priority).collect();
+    let sizes: Vec<usize> = state
+        .signatures
+        .iter()
+        .map(|signature| serde_json::to_vec(signature).map_or(0, |bytes| bytes.len()))
+        .collect();
+    let mut active = vec![true; state.signatures.len()];
+    trim_active_signatures(
+        &priorities,
+        &sizes,
+        max_bytes,
+        &mut active,
+        |active_mask| {
+            if active_mask.iter().all(|&flag| flag) {
+                return serialize(state);
+            }
+            let mut candidate = state.clone();
+            candidate.signatures = state
+                .signatures
+                .iter()
+                .zip(active_mask)
+                .filter(|&(_, &keep)| keep)
+                .map(|(signature, _)| signature.clone())
+                .collect();
+            serialize(&candidate)
+        },
+        Vec::len,
+    )
+}
+
+fn trim_active_signatures<O>(
+    priorities: &[u8],
+    sizes: &[usize],
+    max_bytes: usize,
+    active: &mut [bool],
+    mut encode: impl FnMut(&[bool]) -> Result<O, ProviderError>,
+    len_of: impl Fn(&O) -> usize,
+) -> Result<(O, bool), ProviderError> {
+    let body = encode(active)?;
+    let initial_len = len_of(&body);
+    if initial_len <= max_bytes {
         return Ok((body, false));
     }
 
-    if state.signatures.is_empty() {
+    if !active.iter().any(|&flag| flag) {
         return Err(ProviderError::TooLarge {
-            bytes: body.len(),
+            bytes: initial_len,
             limit: max_bytes,
         });
     }
 
-    let mut without_signatures = state.clone();
-    without_signatures.signatures.clear();
-    let base_bytes = serialize(&without_signatures)?.len();
+    active.fill(false);
+    let base_bytes = len_of(&encode(active)?);
+    active.fill(true);
     if base_bytes > max_bytes {
         return Err(ProviderError::TooLarge {
             bytes: base_bytes,
@@ -235,12 +274,12 @@ pub(super) fn trim_and_encode(
     }
 
     let max_single_signature = max_bytes - base_bytes;
-    let mut trimmed = state.clone();
-    while !trimmed.signatures.is_empty() {
-        let drop_index = pick_signature_to_drop(&trimmed.signatures, max_single_signature);
-        trimmed.signatures.remove(drop_index);
-        let candidate = serialize(&trimmed)?;
-        if candidate.len() <= max_bytes {
+    while let Some(drop_index) =
+        pick_active_drop_index(active, priorities, sizes, max_single_signature)
+    {
+        active[drop_index] = false;
+        let candidate = encode(active)?;
+        if len_of(&candidate) <= max_bytes {
             return Ok((candidate, true));
         }
     }
@@ -251,37 +290,39 @@ pub(super) fn trim_and_encode(
     })
 }
 
-fn pick_signature_to_drop(signatures: &[SignatureState], max_single_signature: usize) -> usize {
-    let sizes: Vec<usize> = signatures
-        .iter()
-        .map(|signature| serde_json::to_vec(signature).map_or(0, |bytes| bytes.len()))
-        .collect();
-
-    // First drop the largest signature that cannot fit even on its own.
+fn pick_active_drop_index(
+    active: &[bool],
+    priorities: &[u8],
+    sizes: &[usize],
+    max_single_signature: usize,
+) -> Option<usize> {
+    // First drop the largest active signature that cannot fit even on its own.
     let mut unfittable: Option<(usize, usize)> = None;
-    for (index, &size) in sizes.iter().enumerate() {
+    for index in 0..active.len() {
+        if !active[index] {
+            continue;
+        }
+        let size = sizes[index];
         if size > max_single_signature && unfittable.is_none_or(|(_, best)| size >= best) {
             unfittable = Some((index, size));
         }
     }
     if let Some((index, _)) = unfittable {
-        return index;
+        return Some(index);
     }
 
     // Otherwise drop lowest priority tier first, breaking ties by largest size.
-    let mut drop_index = 0;
-    let mut drop_key = (
-        signature_priority(&signatures[0]),
-        std::cmp::Reverse(sizes[0]),
-    );
-    for (index, (signature, &size)) in signatures.iter().zip(&sizes).enumerate().skip(1) {
-        let key = (signature_priority(signature), std::cmp::Reverse(size));
-        if key <= drop_key {
-            drop_key = key;
-            drop_index = index;
+    let mut best: Option<(usize, (u8, std::cmp::Reverse<usize>))> = None;
+    for index in 0..active.len() {
+        if !active[index] {
+            continue;
+        }
+        let key = (priorities[index], std::cmp::Reverse(sizes[index]));
+        if best.is_none_or(|(_, best_key)| key <= best_key) {
+            best = Some((index, key));
         }
     }
-    drop_index
+    best.map(|(index, _)| index)
 }
 
 fn signature_priority(signature: &SignatureState) -> u8 {
@@ -397,17 +438,30 @@ pub(super) fn trim_model(env_name: &str, model: &str) -> Result<String, Provider
     Ok(model.to_owned())
 }
 
+enum SecretError {
+    Empty,
+    InvalidByte,
+}
+
+fn validate_trimmed_secret_bytes(bytes: &[u8]) -> Result<(), SecretError> {
+    if bytes.is_empty() {
+        return Err(SecretError::Empty);
+    }
+    if !bytes.iter().all(u8::is_ascii_graphic) {
+        return Err(SecretError::InvalidByte);
+    }
+    Ok(())
+}
+
 fn validate_secret(env_name: &str, api_key: &str) -> Result<String, ProviderError> {
     let key = api_key.trim();
-    if key.is_empty() {
-        return Err(config(format!("{env_name} is empty")));
-    }
-    if !key.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return Err(config(format!(
+    match validate_trimmed_secret_bytes(key.as_bytes()) {
+        Ok(()) => Ok(key.to_owned()),
+        Err(SecretError::Empty) => Err(config(format!("{env_name} is empty"))),
+        Err(SecretError::InvalidByte) => Err(config(format!(
             "{env_name} must be printable ASCII without spaces"
-        )));
+        ))),
     }
-    Ok(key.to_owned())
 }
 
 pub(super) fn bearer_header(env_name: &str, api_key: &str) -> Result<AuthHeader, ProviderError> {
@@ -437,7 +491,15 @@ pub(super) fn api_key_header(
     })
 }
 
+fn install_crypto_provider() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 pub(super) fn http_client(endpoint: &Url) -> Result<Client, ProviderError> {
+    install_crypto_provider();
     let mut client = Client::builder().user_agent(USER_AGENT);
     if is_loopback(endpoint) {
         client = client.no_proxy();
@@ -1086,5 +1148,152 @@ mod tests {
         );
         let long = "x".repeat(MAX_ERROR_CHARS + 1);
         assert_eq!(summarize(&long), format!("{}...", &long[..MAX_ERROR_CHARS]));
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_pick_drop_index_priority_and_unfittable_rules() {
+        let len: usize = kani::any();
+        kani::assume((1..=4).contains(&len));
+
+        let mut priorities = [0u8; 4];
+        let mut sizes = [0usize; 4];
+        let all_active = [true; 4];
+        for i in 0..len {
+            let priority: u8 = kani::any();
+            kani::assume(priority <= 2);
+            priorities[i] = priority;
+            sizes[i] = kani::any();
+        }
+        let max_single: usize = kani::any();
+
+        let index = pick_active_drop_index(
+            &all_active[..len],
+            &priorities[..len],
+            &sizes[..len],
+            max_single,
+        )
+        .unwrap();
+        assert!(index < len);
+
+        let any_unfittable = sizes[..len].iter().any(|&size| size > max_single);
+        if any_unfittable {
+            assert!(sizes[index] > max_single);
+            for &size in &sizes[..len] {
+                assert!(sizes[index] >= size);
+            }
+        } else {
+            for i in 0..len {
+                assert!(priorities[index] <= priorities[i]);
+                if priorities[i] == priorities[index] {
+                    assert!(sizes[index] >= sizes[i]);
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_trim_and_encode_budget_and_trimmed_flag() {
+        let sig_count: usize = kani::any();
+        kani::assume(sig_count <= 3);
+
+        let mut priorities = [0u8; 3];
+        let mut sizes = [0usize; 3];
+        let mut initial_sig_bytes = 0usize;
+        for i in 0..sig_count {
+            let priority: u8 = kani::any();
+            let size: usize = kani::any();
+            kani::assume(priority <= 2 && (1..=32).contains(&size));
+            priorities[i] = priority;
+            sizes[i] = size;
+            initial_sig_bytes += size;
+        }
+
+        let base_bytes: usize = kani::any();
+        let max_bytes: usize = kani::any();
+        kani::assume((1..=64).contains(&base_bytes) && (1..=96).contains(&max_bytes));
+
+        let mut active = [true; 3];
+        let initial_total = base_bytes + initial_sig_bytes;
+        let result = trim_active_signatures(
+            &priorities[..sig_count],
+            &sizes[..sig_count],
+            max_bytes,
+            &mut active[..sig_count],
+            |mask| {
+                let mut sig_total = 0usize;
+                for i in 0..3 {
+                    if i < mask.len() && mask[i] {
+                        sig_total += sizes[i];
+                    }
+                }
+                Ok(base_bytes + sig_total)
+            },
+            |&len| len,
+        );
+
+        if base_bytes > max_bytes {
+            assert_eq!(
+                result,
+                Err(ProviderError::TooLarge {
+                    bytes: base_bytes,
+                    limit: max_bytes,
+                })
+            );
+        } else {
+            let (total_bytes, trimmed) = result.unwrap();
+            assert!(total_bytes <= max_bytes);
+            assert_eq!(trimmed, initial_total > max_bytes);
+            if !trimmed {
+                for &flag in &active[..sig_count] {
+                    assert!(flag);
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_retry_backoff_bounded_and_monotonic() {
+        let initial_ms: u64 = kani::any();
+        let max_ms: u64 = kani::any();
+        kani::assume(initial_ms <= max_ms && max_ms <= 60_000);
+        let retry = Retry {
+            max_retries: 2,
+            initial_backoff: Duration::from_millis(initial_ms),
+            max_backoff: Duration::from_millis(max_ms),
+        };
+        let attempt: u32 = kani::any();
+        let wait = retry.backoff(attempt);
+        assert!(retry.initial_backoff <= wait && wait <= retry.max_backoff);
+        if attempt < u32::MAX {
+            assert!(wait <= retry.backoff(attempt + 1));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_validate_secret_blocks_whitespace_and_control_chars() {
+        let len: usize = kani::any();
+        kani::assume(len <= 4);
+        let bytes: [u8; 4] = kani::any();
+        let slice = &bytes[..len];
+        match validate_trimmed_secret_bytes(slice) {
+            Ok(()) => {
+                assert!(!slice.is_empty());
+                assert!(slice.iter().all(|byte| byte.is_ascii_graphic()));
+            }
+            Err(SecretError::Empty) => {
+                assert!(slice.is_empty());
+            }
+            Err(SecretError::InvalidByte) => {
+                assert!(slice.iter().any(|byte| !byte.is_ascii_graphic()));
+            }
+        }
     }
 }

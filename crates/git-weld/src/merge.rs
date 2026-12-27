@@ -125,6 +125,13 @@ impl Region {
     }
 }
 
+enum MergeValidationError {
+    UncoveredFile(Version),
+    OutOfOrder(Version, usize),
+    UnmergedLines(Version),
+    WrongVersions(Resolution, Range<usize>),
+}
+
 /// The merge produced regions that do not fit the three versions, which would
 /// be a bug in the merge algorithm.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -213,49 +220,40 @@ impl<'a> LineMerge<'a> {
     // Every version must be covered by its regions in order, and a region
     // must only differ between the versions its resolution says changed.
     fn validate(&self) -> Result<(), InvalidMerge> {
-        for version in Version::ALL {
-            if self.starts[version.index()].last() != Some(&self.versions.get(version).len()) {
-                return Err(InvalidMerge(format!(
-                    "the {version} lines do not cover the file"
-                )));
-            }
-            let mut next = 0;
-            for region in &self.regions {
-                let lines = region.lines(version);
-                if lines.start != next || lines.end < lines.start {
-                    return Err(InvalidMerge(format!(
-                        "the {version} lines are out of order at line {next}"
-                    )));
+        self.validate_invariants().map_err(|error| {
+            InvalidMerge(match error {
+                MergeValidationError::UncoveredFile(version) => {
+                    format!("the {version} lines do not cover the file")
                 }
-                next = lines.end;
-            }
-            if next != self.line_count(version) {
-                return Err(InvalidMerge(format!(
-                    "the {version} lines are not all merged"
-                )));
-            }
-        }
-        for region in &self.regions {
-            let same = |left: Version, right: Version| {
-                self.slice(left, region.lines(left)) == self.slice(right, region.lines(right))
-            };
-            let consistent = match region.resolution {
-                Resolution::Unchanged => {
-                    same(Version::Base, Version::Ours) && same(Version::Base, Version::Theirs)
+                MergeValidationError::OutOfOrder(version, next) => {
+                    format!("the {version} lines are out of order at line {next}")
                 }
-                Resolution::Ours => same(Version::Base, Version::Theirs),
-                Resolution::Theirs => same(Version::Base, Version::Ours),
-                Resolution::Both => same(Version::Ours, Version::Theirs),
-                Resolution::Conflict => true,
-            };
-            if !consistent {
-                return Err(InvalidMerge(format!(
-                    "a {:?} region at base lines {:?} changes the wrong versions",
-                    region.resolution, region.base
-                )));
-            }
-        }
-        Ok(())
+                MergeValidationError::UnmergedLines(version) => {
+                    format!("the {version} lines are not all merged")
+                }
+                MergeValidationError::WrongVersions(resolution, base) => {
+                    format!(
+                        "a {resolution:?} region at base lines {base:?} changes the wrong versions"
+                    )
+                }
+            })
+        })
+    }
+
+    fn validate_invariants(&self) -> Result<(), MergeValidationError> {
+        validate_merge_slices(
+            [
+                self.versions.get(Version::Base),
+                self.versions.get(Version::Ours),
+                self.versions.get(Version::Theirs),
+            ],
+            [
+                &self.starts[Version::Base.index()],
+                &self.starts[Version::Ours.index()],
+                &self.starts[Version::Theirs.index()],
+            ],
+            &self.regions,
+        )
     }
 
     pub fn regions(&self) -> &[Region] {
@@ -458,15 +456,67 @@ impl<'a> LineMerge<'a> {
     }
 }
 
-fn line_starts<'line>(count: usize, line: impl Fn(usize) -> Option<&'line [u8]>) -> Vec<usize> {
-    let mut starts = Vec::with_capacity(count + 1);
-    let mut offset = 0;
-    starts.push(offset);
-    for index in 0..count {
-        offset += line(index).map_or(0, <[u8]>::len);
-        starts.push(offset);
+fn validate_merge_slices(
+    texts: [&[u8]; 3],
+    starts: [&[usize]; 3],
+    regions: &[Region],
+) -> Result<(), MergeValidationError> {
+    for version in Version::ALL {
+        let index = version.index();
+        if starts[index].last() != Some(&texts[index].len()) {
+            return Err(MergeValidationError::UncoveredFile(version));
+        }
+        let mut next = 0;
+        for region in regions {
+            let lines = region.lines(version);
+            if lines.start != next || lines.end < lines.start {
+                return Err(MergeValidationError::OutOfOrder(version, next));
+            }
+            next = lines.end;
+        }
+        if next != starts[index].len() - 1 {
+            return Err(MergeValidationError::UnmergedLines(version));
+        }
     }
+    for region in regions {
+        let slice = |version: Version| {
+            let index = version.index();
+            let lines = region.lines(version);
+            &texts[index][starts[index][lines.start]..starts[index][lines.end]]
+        };
+        let same = |left: Version, right: Version| slice(left) == slice(right);
+        let consistent = match region.resolution {
+            Resolution::Unchanged => {
+                same(Version::Base, Version::Ours) && same(Version::Base, Version::Theirs)
+            }
+            Resolution::Ours => same(Version::Base, Version::Theirs),
+            Resolution::Theirs => same(Version::Base, Version::Ours),
+            Resolution::Both => same(Version::Ours, Version::Theirs),
+            Resolution::Conflict => true,
+        };
+        if !consistent {
+            return Err(MergeValidationError::WrongVersions(
+                region.resolution,
+                region.base.clone(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn line_starts<'line>(count: usize, line: impl Fn(usize) -> Option<&'line [u8]>) -> Vec<usize> {
+    let mut starts = vec![0; count + 1];
+    fill_line_starts(&mut starts, line);
     starts
+}
+
+fn fill_line_starts<'line>(starts: &mut [usize], line: impl Fn(usize) -> Option<&'line [u8]>) {
+    let mut offset = 0;
+    starts[0] = 0;
+    for index in 0..starts.len() - 1 {
+        offset += line(index).map_or(0, <[u8]>::len);
+        starts[index + 1] = offset;
+    }
 }
 
 /// A run of regions in [`LineMerge::render`]: written from one side when
@@ -1218,5 +1268,206 @@ mod tests {
             fs::metadata(&ours).unwrap().permissions().mode() & 0o777,
             0o640
         );
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_line_starts_accumulates_offsets() {
+        let line_count: usize = kani::any();
+        kani::assume(line_count <= 3);
+
+        let l0: usize = kani::any();
+        let l1: usize = kani::any();
+        let l2: usize = kani::any();
+        kani::assume((1..=4).contains(&l0) && (1..=4).contains(&l1) && (1..=4).contains(&l2));
+        let lengths = [l0, l1, l2];
+        let backing = [b'a'; 4];
+        let mut starts = [0usize; 4];
+        fill_line_starts(&mut starts[..line_count + 1], |index| {
+            Some(&backing[..lengths[index]])
+        });
+        assert_eq!(starts[0], 0);
+        let mut expected = 0usize;
+        for i in 0..line_count {
+            assert_eq!(starts[i], expected);
+            expected += lengths[i];
+            assert!(starts[i] < starts[i + 1]);
+        }
+        assert_eq!(starts[line_count], expected);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_line_at_and_line_span_bytes_invariants() {
+        let line_count: usize = kani::any();
+        kani::assume((1..=3).contains(&line_count));
+
+        let l0: usize = kani::any();
+        let l1: usize = kani::any();
+        let l2: usize = kani::any();
+        kani::assume((1..=4).contains(&l0) && (1..=4).contains(&l1) && (1..=4).contains(&l2));
+        let starts = match line_count {
+            1 => vec![0, l0],
+            2 => vec![0, l0, l0 + l1],
+            _ => vec![0, l0, l0 + l1, l0 + l1 + l2],
+        };
+        let total_len = *starts.last().unwrap();
+        let versions = Versions {
+            base: Vec::new(),
+            ours: Vec::new(),
+            theirs: Vec::new(),
+        };
+        let merge = LineMerge {
+            versions: &versions,
+            starts: [starts, vec![0], vec![0]],
+            regions: Vec::new(),
+        };
+
+        let offset: usize = kani::any();
+        let line = merge.line_at(Version::Base, offset);
+        assert!(line <= line_count);
+        if offset < total_len {
+            let line_bytes = merge.bytes(Version::Base, line..line + 1);
+            assert!(line_bytes.start <= offset && offset < line_bytes.end);
+        } else {
+            assert_eq!(line, line_count);
+        }
+
+        let start: usize = kani::any();
+        let end: usize = kani::any();
+        kani::assume(start <= end && end <= total_len);
+        let span = merge.line_span_bytes(Version::Base, start..end);
+        if start < end {
+            assert!(span.start <= start && end <= span.end && span.end <= total_len);
+        } else {
+            assert_eq!(span, start..start);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_writer_lines_since_bounds() {
+        let prefix_len: usize = kani::any();
+        let body_len: usize = kani::any();
+        kani::assume(prefix_len <= 4 && body_len <= 4);
+
+        let mut prefix = [b'a'; 4];
+        for byte in &mut prefix[..prefix_len] {
+            let newline: bool = kani::any();
+            *byte = if newline { b'\n' } else { b'a' };
+        }
+        let mut body = [b'a'; 4];
+        for byte in &mut body[..body_len] {
+            let newline: bool = kani::any();
+            *byte = if newline { b'\n' } else { b'a' };
+        }
+
+        let mut writer = Writer::default();
+        writer.write(&prefix[..prefix_len]);
+        let position = writer.position();
+        writer.write(&body[..body_len]);
+        let range = writer.lines_since(position);
+        if body_len == 0 {
+            assert_eq!(range, None);
+        } else {
+            let range = range.unwrap();
+            assert!(1 <= *range.start() && *range.start() <= *range.end());
+        }
+    }
+
+    fn symbolic_byte() -> u8 {
+        if kani::any() { b'a' } else { b'b' }
+    }
+
+    fn symbolic_resolution() -> Resolution {
+        let choice: u8 = kani::any();
+        kani::assume(choice <= 4);
+        match choice {
+            0 => Resolution::Unchanged,
+            1 => Resolution::Ours,
+            2 => Resolution::Theirs,
+            3 => Resolution::Both,
+            _ => Resolution::Conflict,
+        }
+    }
+
+    fn symbolic_range() -> Range<usize> {
+        let start: usize = kani::any();
+        let end: usize = kani::any();
+        kani::assume(start <= 2 && end <= 2);
+        start..end
+    }
+
+    fn symbolic_region() -> Region {
+        Region {
+            resolution: symbolic_resolution(),
+            base: symbolic_range(),
+            ours: symbolic_range(),
+            theirs: symbolic_range(),
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_validate_enforces_partition_and_consistency() {
+        let base_len: usize = kani::any();
+        let ours_len: usize = kani::any();
+        let theirs_len: usize = kani::any();
+        kani::assume(base_len <= 2 && ours_len <= 2 && theirs_len <= 2);
+
+        let base_buf = [symbolic_byte(), symbolic_byte()];
+        let ours_buf = [symbolic_byte(), symbolic_byte()];
+        let theirs_buf = [symbolic_byte(), symbolic_byte()];
+        let unit = [0usize, 1, 2];
+        let texts = [
+            &base_buf[..base_len],
+            &ours_buf[..ours_len],
+            &theirs_buf[..theirs_len],
+        ];
+        let starts = [
+            &unit[..base_len + 1],
+            &unit[..ours_len + 1],
+            &unit[..theirs_len + 1],
+        ];
+
+        let region_count: usize = kani::any();
+        kani::assume(region_count <= 2);
+        let region_buf = [symbolic_region(), symbolic_region()];
+        let regions = &region_buf[..region_count];
+
+        if validate_merge_slices(texts, starts, regions).is_ok() {
+            for version in Version::ALL {
+                let index = version.index();
+                let mut cursor = 0usize;
+                for region in regions {
+                    let lines = region.lines(version);
+                    assert_eq!(lines.start, cursor);
+                    assert!(lines.start <= lines.end);
+                    cursor = lines.end;
+                }
+                assert_eq!(cursor, starts[index].len() - 1);
+            }
+            for region in regions {
+                let base = &texts[0][starts[0][region.base.start]..starts[0][region.base.end]];
+                let ours = &texts[1][starts[1][region.ours.start]..starts[1][region.ours.end]];
+                let theirs =
+                    &texts[2][starts[2][region.theirs.start]..starts[2][region.theirs.end]];
+                match region.resolution {
+                    Resolution::Unchanged => {
+                        assert_eq!(base, ours);
+                        assert_eq!(base, theirs);
+                    }
+                    Resolution::Ours => assert_eq!(base, theirs),
+                    Resolution::Theirs => assert_eq!(base, ours),
+                    Resolution::Both => assert_eq!(ours, theirs),
+                    Resolution::Conflict => {}
+                }
+            }
+        }
     }
 }

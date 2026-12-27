@@ -1,13 +1,13 @@
 # Coding Standards
 
-These standards govern code changes, reviews, and documentation in `git-weld`. Read [`GLOSSARY.md`](GLOSSARY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), [`docs/adr/0001-same-file-signature-hoisting.md`](docs/adr/0001-same-file-signature-hoisting.md), [`docs/adr/0002-sqlite-decision-cache.md`](docs/adr/0002-sqlite-decision-cache.md), and [`docs/adr/0003-ci-gated-crates-io-publishing.md`](docs/adr/0003-ci-gated-crates-io-publishing.md) alongside this file.
+These standards govern code changes, reviews, and documentation in `git-weld`. Read [`GLOSSARY.md`](GLOSSARY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), [`docs/adr/0001-same-file-signature-hoisting.md`](docs/adr/0001-same-file-signature-hoisting.md), [`docs/adr/0002-sqlite-decision-cache.md`](docs/adr/0002-sqlite-decision-cache.md), [`docs/adr/0003-ci-gated-crates-io-publishing.md`](docs/adr/0003-ci-gated-crates-io-publishing.md), and [`docs/adr/0004-kani-formal-verification.md`](docs/adr/0004-kani-formal-verification.md) alongside this file.
 
 ## 1. Fail-Safe Manual Fallback Invariant
 
 - **Never corrupt or guess on a merge.** Every failure mode must degrade safely to standard diff3 conflict markers for **manual resolution** (exit code `1`), preserving non-overlapping line edits from `LineMerge`:
   - Unsupported file extensions, non-UTF-8 inputs, or syntax errors in **base**, **ours**, or **theirs** (`crates/git-weld/src/semantic.rs`).
   - **Conflicts** outside every syntactic **item** (`crates/git-weld/src/semantic.rs`).
-  - Unknown or unconfigured **providers**, network/HTTP errors, timeouts, request size limits (`> 128 KiB`), or schema-invalid responses (`crates/git-weld/src/provider.rs`).
+  - Unknown or unconfigured **providers**, network/HTTP errors, timeouts, per-provider request size limits (`> 128 KiB` for `jev`, `ollama`, and `clef`; `> 256 KiB` for `openai`; `> 512 KiB` for `gemini`), or schema-invalid responses (`crates/git-weld/src/provider.rs`).
   - **Decisions** with action `Manual` or confidence `<= threshold` (default `AUTO_RESOLVE_THRESHOLD = 0.95`, configurable via `--threshold` / `WELD_THRESHOLD` in `(0, 1]`; `crates/git-weld/src/provider.rs` and `crates/git-weld/src/lib.rs`).
   - Stitched output that fails syntax verification in `SemanticMerge::resolve_with_labels` (including Python `block` nodes with no non-comment statements), which selectively rolls back individually invalid or mutually incompatible **chunks** (or all **chunks** when a safe subset cannot be isolated) to **manual resolution** (`crates/git-weld/src/semantic.rs`).
 - **Protect `%A` on driver errors.** Unreadable inputs, uncreatable output files, or invalid CLI flags must exit with code `2` without modifying `%A` (`git_weld::run_driver` in `crates/git-weld/src/lib.rs` and `crates/git-weld/src/main.rs`). Write merged output atomically via `NamedTempFile` in the target directory while preserving file permissions (`crates/git-weld/src/merge.rs`).
@@ -27,7 +27,7 @@ Use the exact terms defined in [`GLOSSARY.md`](GLOSSARY.md) in types, identifier
   - **Diverged item** (`semantic::DivergedItem`) is an **item** that both **sides** changed differently relative to **base**, whether or not the line edits overlap.
 - **`Item` vs Container**:
   - **Item** is a named syntactic declaration in one **version**, including its leading comments, attributes, and decorators.
-  - Containers (`impl`, `trait`, `mod`, and `extern` blocks in Rust; `class` definitions in Python) have member **items** that are compared and chunked individually unless a **conflict** touches the container's own header or delimiters.
+  - Containers (`impl`, `trait`, `mod`, and `extern` blocks in Rust; `class` definitions in Python; `class`, `abstract class`, and `namespace`/`module` declarations in JavaScript, TypeScript, and TSX; Go has no nested member containers) have member **items** that are compared and chunked individually unless a **conflict** touches the container's own header or delimiters.
 - **`Hoisted signature` (`SignatureState`)**:
   - Same-file declaration headers and member signatures (one level deep, executable bodies omitted) referenced by a **chunk**, per [ADR-0001](docs/adr/0001-same-file-signature-hoisting.md).
 - **Qualify `manual` and `model`**:
@@ -38,8 +38,8 @@ Use the exact terms defined in [`GLOSSARY.md`](GLOSSARY.md) in types, identifier
 
 - **Environment injection (`provider::Env`) and empty-variable resilience.** Providers must read environment variables only through the `Env` closure passed to `from_env(env: Env)` (and threaded from `git_weld::run_driver` in `crates/git-weld/src/lib.rs`), never by calling `std::env::var` directly inside provider modules (`crates/git-weld/src/provider.rs`). Empty or whitespace-only optional environment variables (including `WELD_NO_CACHE=""`) must be treated as unset rather than failing CLI parsing.
 - **Never leak credentials.** Mark authorization headers with `HeaderValue::set_sensitive(true)` and implement `fmt::Debug` manually on every provider holding an API key so keys never appear in debug output, logs, or error messages.
-- **HTTPS required for remote endpoints.** Reject plain `http://` URLs unless the host is loopback (`localhost`, `127.0.0.0/8`, or `::1`), and reject URLs containing embedded userinfo credentials, query strings, or fragments (`SystemOneClient` in `crates/git-weld/src/provider/http.rs`, `crates/git-weld/src/provider/jev.rs`, `crates/git-weld/src/provider/ollama.rs`).
-- **Cache hygiene ([ADR-0002](docs/adr/0002-sqlite-decision-cache.md)).** Store only SHA-256 keys and **decisions** (never source code) in `<git-common-dir>/git-weld/cache`. Never cache answers produced when **hoisted signatures** had to be trimmed to fit the 128 KiB request limit (`Evaluation.trimmed` in `provider::evaluate_with_cache`).
+- **HTTPS required for remote endpoints.** Reject plain `http://` URLs unless the host is loopback (`localhost`, `127.0.0.0/8`, or `::1`), and reject URLs containing embedded userinfo credentials, query strings, or fragments (`SystemOneClient` in `crates/git-weld/src/provider/http.rs`, `crates/git-weld/src/provider/jev.rs`, `crates/git-weld/src/provider/ollama.rs`, `crates/git-weld/src/provider/gemini.rs`, `crates/git-weld/src/provider/clef.rs`, and `crates/git-weld/src/provider/openai.rs`).
+- **Cache hygiene ([ADR-0002](docs/adr/0002-sqlite-decision-cache.md)).** Store only SHA-256 keys and **decisions** (never source code) in `<git-common-dir>/git-weld/cache`. Never cache answers produced when **hoisted signatures** had to be trimmed to fit the per-provider request limit (`128 KiB` for `jev`, `ollama`, and `clef`; `256 KiB` for `openai`; `512 KiB` for `gemini`; `Evaluation.trimmed` in `provider::evaluate_with_cache`).
 
 ## 4. Offline, Deterministic Testing
 
@@ -50,11 +50,12 @@ Use the exact terms defined in [`GLOSSARY.md`](GLOSSARY.md) in types, identifier
 ## 5. Prose and Documentation Style
 
 - **No em dashes or en dashes.** Never use the em dash (`U+2014`) or en dash (`U+2013`) in documentation, comments, commit messages, or diagnostics. Use colons, semicolons, parentheses, commas, or separate sentences instead.
-- **Required verification.** Every change must pass all four checks in [`CONTRIBUTING.md`](CONTRIBUTING.md):
+- **Required verification.** Every change must pass all checks in [`CONTRIBUTING.md`](CONTRIBUTING.md), and changes touching formally verified kernels ([ADR-0004](docs/adr/0004-kani-formal-verification.md)) must keep their colocated `#[cfg(kani)] mod verification` proofs passing:
   - `cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets --locked -- -D warnings`
   - `cargo test --workspace --locked`
   - `cargo audit --deny warnings`
+  - `cargo kani --workspace --output-format=terse -j`
 
 ## 6. Release and Changelog Discipline ([ADR-0003](docs/adr/0003-ci-gated-crates-io-publishing.md))
 

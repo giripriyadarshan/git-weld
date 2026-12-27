@@ -14,6 +14,8 @@ The `clef` provider sends all uncached decidable chunks of a file in one request
 ## Limits and Wire Details
 
 - **Request limit:** `128 KiB` serialized JSON payload (with priority-based hoisted signature trimming if exceeded).
+- **Chunk limit:** Up to `64` chunks per request. Exceeding 64 chunks fails cleanly with `ProviderError::TooManyChunks` and falls back to manual resolution.
+- **Model field:** Sends only the trailing model slug (for example, `clef-2`) in the request JSON `model` field while keeping the full configured path (for example, `@cf/cloudflare/clef-2`) in the URL and cache key.
 - **Response formats:** Accepts both Cloudflare's wrapped envelope (`{"success": true, "result": {...}}`) and direct payloads (`{"answers": {...}}`). A `success: false` response surfaces Cloudflare's error messages as `ProviderError::InvalidResponse`.
 - **Cache key:** `clef:<configured_model>:clef-choice-v1`.
 - **Error messages:** Extracts `errors[].message` from Cloudflare JSON errors and appends `(check CLOUDFLARE_API_TOKEN)` on HTTP `401` or `403`.

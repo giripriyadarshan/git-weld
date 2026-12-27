@@ -1,0 +1,42 @@
+class GitWeld < Formula
+  desc "A semantic Git merge driver with a safe manual-conflict fallback"
+  homepage "https://giripriyadarshan.github.io/git-weld/"
+  version "{{VERSION}}"
+  license "MIT"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/giripriyadarshan/git-weld/releases/download/{{TAG}}/git-weld-aarch64-apple-darwin-{{TAG}}.tgz"
+      sha256 "{{SHA256_AARCH64_APPLE_DARWIN}}"
+    end
+
+    on_intel do
+      url "https://github.com/giripriyadarshan/git-weld/releases/download/{{TAG}}/git-weld-x86_64-apple-darwin-{{TAG}}.tgz"
+      sha256 "{{SHA256_X86_64_APPLE_DARWIN}}"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      if Hardware::CPU.is_64_bit?
+        url "https://github.com/giripriyadarshan/git-weld/releases/download/{{TAG}}/git-weld-aarch64-unknown-linux-musl-{{TAG}}.tgz"
+        sha256 "{{SHA256_AARCH64_UNKNOWN_LINUX_MUSL}}"
+      end
+    end
+
+    on_intel do
+      if Hardware::CPU.is_64_bit?
+        url "https://github.com/giripriyadarshan/git-weld/releases/download/{{TAG}}/git-weld-x86_64-unknown-linux-musl-{{TAG}}.tgz"
+        sha256 "{{SHA256_X86_64_UNKNOWN_LINUX_MUSL}}"
+      end
+    end
+  end
+
+  def install
+    bin.install "git-weld"
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/git-weld --version")
+  end
+end

@@ -12,13 +12,14 @@ git-weld init --provider ollama --threshold 0.95 --extensions rs,py,go,ts,tsx
 
 | Flag | Effect |
 |------|--------|
-| `--provider <NAME>` | Appends `--provider <NAME>` to `merge.git-weld.driver`. Only ASCII letters, digits, `-`, and `_` are allowed. |
+| `--provider <NAME>` | Appends `--provider <NAME>` to `merge.git-weld.driver`. Must match a supported provider name (case-insensitive: `clef`, `gemini`, `jev`, `manual`, `mock`, `ollama`, `openai`). |
 | `--threshold <FLOAT>` | Appends `--threshold <FLOAT>` to `merge.git-weld.driver` (must be in `(0, 1]`). |
-| `--extensions <LIST>` | Comma-separated file extensions to add to `.gitattributes` (leading dots optional). Defaults to all 11 supported extensions: `rs,py,go,js,jsx,mjs,cjs,ts,tsx,mts,cts`. |
-| `--no-gitattributes` | Skips creating or editing `.gitattributes`. |
+| `--extensions <LIST>` | Comma-separated file extensions to add to `.gitattributes` or `<git-common-dir>/info/attributes` (leading dots optional). Defaults to all 11 supported extensions: `rs,py,go,js,jsx,mjs,cjs,ts,tsx,mts,cts`. |
+| `--local-attributes` | Writes `merge=git-weld` entries to `<git-common-dir>/info/attributes` instead of `.gitattributes` (creating `info/` if missing). Conflicts with `--no-gitattributes`. |
+| `--no-gitattributes` | Skips creating or editing `.gitattributes`. Conflicts with `--local-attributes`. |
 | `--no-exclude` | Skips adding `.git-weld.log` and `.git-weld.log.1` to `<git-common-dir>/info/exclude`. |
 
-Running `git-weld init` again is idempotent: existing matching lines in `.gitattributes` and `info/exclude` are not duplicated.
+Running `git-weld init` again is idempotent: existing matching lines in `.gitattributes`, `<git-common-dir>/info/attributes`, and `info/exclude` are not duplicated.
 
 ## Manual Git Configuration
 
@@ -87,15 +88,10 @@ src/**/*.rs merge=git-weld
 If your team does not track `merge=git-weld` in `.gitattributes`, run:
 
 ```sh
-git-weld init --no-gitattributes
+git-weld init --local-attributes
 ```
 
-and add the patterns to `.git/info/attributes` (or `$(git rev-parse --git-common-dir)/info/attributes` when using linked worktrees):
-
-```gitattributes
-*.rs merge=git-weld
-*.ts merge=git-weld
-```
+This writes the `merge=git-weld` entries to `<git-common-dir>/info/attributes` (creating `info/` if missing), which works for both standard repositories and linked worktrees without touching tracked files. To manage attribute entries manually instead, pass `--no-gitattributes` and edit `.git/info/attributes` directly.
 
 Verify which driver Git selects for a file:
 

@@ -20,7 +20,25 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run workspace tests (with workspace guards)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          WELD_REQUIRE_WORKSPACE_GUARDS: "1"
+        run: cargo test --workspace --locked
+      - name: Run workspace tests
+        if: matrix.os != 'ubuntu-latest'
+        run: cargo test --workspace --locked
 
   security-audit:
     name: Security Audit
@@ -34,3 +52,13 @@ jobs:
         uses: taiki-e/install-action@cargo-audit
       - name: Audit dependencies with cargo-audit
         run: cargo audit --deny warnings
+
+  formal-verification:
+    name: Formal Verification (Kani)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: model-checking/kani-github-action@v1
+        with:
+          kani-version: "0.69.0"
+          args: "--workspace --output-format=terse -j"
