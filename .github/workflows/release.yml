@@ -481,31 +481,39 @@ jobs:
           out.write_text(template)
           PY
 
-      - name: Check Homebrew tap token
-        id: secret
+      - name: Check Homebrew tap credentials
+        id: auth
         env:
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           set -euo pipefail
-          if [[ -z "${HOMEBREW_TAP_TOKEN}" ]]; then
-            echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping Homebrew tap update."
-            echo "present=false" >> "$GITHUB_OUTPUT"
+          if [[ -n "${HOMEBREW_TAP_DEPLOY_KEY}" ]]; then
+            echo "mode=deploy_key" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${HOMEBREW_TAP_TOKEN}" ]]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
           else
-            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping giripriyadarshan/homebrew-tap update because neither HOMEBREW_TAP_DEPLOY_KEY nor HOMEBREW_TAP_TOKEN is set."
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Checkout giripriyadarshan/homebrew-tap
-        if: steps.secret.outputs.present == 'true'
-        uses: actions/checkout@v7
-        with:
-          repository: giripriyadarshan/homebrew-tap
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          path: tap
-
       - name: Commit and push formula update
-        if: steps.secret.outputs.present == 'true'
+        if: steps.auth.outputs.mode != 'skip'
+        env:
+          AUTH_MODE: ${{ steps.auth.outputs.mode }}
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        shell: bash
         run: |
           set -euo pipefail
+          if [[ "${AUTH_MODE}" == "deploy_key" ]]; then
+            printf '%s\n' "${HOMEBREW_TAP_DEPLOY_KEY}" > "$RUNNER_TEMP/deploy_key"
+            chmod 600 "$RUNNER_TEMP/deploy_key"
+            export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+            git clone git@github.com:giripriyadarshan/homebrew-tap.git tap
+          else
+            git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/giripriyadarshan/homebrew-tap.git" tap
+          fi
           mkdir -p tap/Formula
           cp rendered/git-weld.rb tap/Formula/git-weld.rb
           cd tap
@@ -517,7 +525,7 @@ jobs:
             exit 0
           fi
           git commit -m "chore(formula): update git-weld to ${GITHUB_REF_NAME}"
-          git push origin HEAD
+          git push origin main
 
   update-scoop:
     name: Update Scoop Bucket
