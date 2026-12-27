@@ -5,7 +5,7 @@
 
 use crate::{
     cache::Cache,
-    merge::{LineMerge, Versions},
+    merge::{ConflictLabels, LineMerge, Version, Versions},
     provider::{self, MergeAction},
     semantic::{Language, SemanticMerge},
 };
@@ -262,13 +262,32 @@ pub fn evaluate_repo(options: &EvalOptions<'_>, env: provider::Env<'_>) -> Resul
                 batch
             });
 
+            let mut takes: Vec<Option<Version>> = vec![None; semantic.chunks().len()];
+            if let Some(batch) = evaluated.as_ref() {
+                for (pos, &chunk_index) in asked.iter().enumerate() {
+                    if let Some(entry) = batch.decisions.get(pos).and_then(Option::as_ref)
+                        && entry.decision.is_auto_resolvable_with(options.threshold)
+                    {
+                        takes[chunk_index] = match entry.decision.decision {
+                            MergeAction::TakeOurs => Some(Version::Ours),
+                            MergeAction::TakeTheirs => Some(Version::Theirs),
+                            MergeAction::Manual => None,
+                        };
+                    }
+                }
+            }
+            if takes.iter().any(Option::is_some) {
+                let _ = semantic.resolve_with_labels(&mut takes, 7, ConflictLabels::DEFAULT);
+            }
+
             for (pos, truth) in truths.into_iter().enumerate() {
                 let Some(truth) = truth else {
                     continue;
                 };
                 chunks_evaluated += 1;
                 ground_truth.record(truth);
-                let chunk_items = semantic.chunks()[asked[pos]].items.clone();
+                let chunk_index = asked[pos];
+                let chunk_items = semantic.chunks()[chunk_index].items.clone();
 
                 let resolved_decision = evaluated
                     .as_ref()
@@ -276,7 +295,7 @@ pub fn evaluate_repo(options: &EvalOptions<'_>, env: provider::Env<'_>) -> Resul
                     .and_then(Option::as_ref);
                 if let Some(entry) = resolved_decision {
                     let conf = entry.decision.confidence.value();
-                    let is_auto = entry.decision.is_auto_resolvable_with(options.threshold);
+                    let is_auto = takes[chunk_index].is_some();
                     let is_correct = entry.decision.decision == truth;
                     let bucket = &mut calibration[bucket_index(conf)];
                     bucket.count += 1;
@@ -415,7 +434,15 @@ fn common_changed_supported_files(
 
 fn changed_files(repo: &Path, from: &str, to: &str) -> HashSet<String> {
     let Ok(output) = git_command(repo)
-        .args(["diff", "--name-only", from, to])
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-only",
+            "-z",
+            from,
+            to,
+        ])
         .output()
     else {
         return HashSet::new();
@@ -423,9 +450,14 @@ fn changed_files(repo: &Path, from: &str, to: &str) -> HashSet<String> {
     if !output.status.success() {
         return HashSet::new();
     }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|line| !line.is_empty())
+    parse_nul_delimited_paths(&output.stdout)
+}
+
+fn parse_nul_delimited_paths(bytes: &[u8]) -> HashSet<String> {
+    bytes
+        .split(|&byte| byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .filter_map(|entry| std::str::from_utf8(entry).ok())
         .map(str::to_owned)
         .collect()
 }
@@ -452,4 +484,239 @@ fn git_command(repo: &Path) -> Command {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(Stdio::null());
     command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn git_ok(repo: &Path, args: &[&str]) {
+        let output = git_command(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", repo.join(".missing-gitconfig"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn init_repo(repo: &Path) {
+        git_ok(
+            repo,
+            &["init", "--quiet", "--initial-branch=main", "--template="],
+        );
+        git_ok(repo, &["config", "user.name", "git-weld tests"]);
+        git_ok(repo, &["config", "user.email", "git-weld@example.invalid"]);
+        git_ok(repo, &["config", "commit.gpgsign", "false"]);
+        git_ok(repo, &["config", "core.autocrlf", "false"]);
+    }
+
+    fn commit_merge(
+        repo: &Path,
+        file: &str,
+        base: &str,
+        ours: &str,
+        theirs: &str,
+        merged: &str,
+        branch: &str,
+    ) {
+        let target = repo.join(file);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&target, base).unwrap();
+        git_ok(repo, &["add", "--", file]);
+        git_ok(repo, &["commit", "--quiet", "-m", "base"]);
+
+        git_ok(repo, &["checkout", "--quiet", "-b", branch]);
+        fs::write(&target, theirs).unwrap();
+        git_ok(repo, &["add", "--", file]);
+        git_ok(repo, &["commit", "--quiet", "-m", "theirs"]);
+
+        git_ok(repo, &["checkout", "--quiet", "main"]);
+        fs::write(&target, ours).unwrap();
+        git_ok(repo, &["add", "--", file]);
+        git_ok(repo, &["commit", "--quiet", "-m", "ours"]);
+
+        let _ = git_command(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", repo.join(".missing-gitconfig"))
+            .args(["merge", "--no-commit", "--no-ff", branch])
+            .output()
+            .unwrap();
+        fs::write(&target, merged).unwrap();
+        git_ok(repo, &["add", "--", file]);
+        git_ok(repo, &["commit", "--quiet", "-m", "merge"]);
+    }
+
+    #[test]
+    fn parse_nul_delimited_paths_preserves_special_utf8_and_skips_invalid_entries() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"src/caf\xc3\xa9.rs\0");
+        raw.extend_from_slice(b"dir with spaces/\"quoted\"\\file.py\0");
+        raw.extend_from_slice(b"line\nbreak\tfile.ts\0");
+        raw.extend_from_slice(b"-leading-dash.go\0");
+        raw.extend_from_slice(b"bad/\xff/path.rs\0");
+        raw.extend_from_slice(b"\0");
+
+        let parsed = parse_nul_delimited_paths(&raw);
+        let expected: HashSet<String> = [
+            "src/caf\u{00e9}.rs",
+            "dir with spaces/\"quoted\"\\file.py",
+            "line\nbreak\tfile.ts",
+            "-leading-dash.go",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn changed_files_and_evaluate_repo_handle_non_ascii_and_spaced_filenames() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        init_repo(repo);
+
+        let file = "src/caf\u{00e9} module/my file.rs";
+        commit_merge(
+            repo,
+            file,
+            "fn value() -> u32 {\n    0\n}\n",
+            "fn value() -> u32 {\n    1\n}\n",
+            "fn value() -> u32 {\n    2\n}\n",
+            "fn value() -> u32 {\n    1\n}\n",
+            "feature",
+        );
+
+        let base_sha = git_stdout_trimmed(repo, &["merge-base", "HEAD^1", "HEAD^2"]).unwrap();
+        let changed_ours = changed_files(repo, &base_sha, "HEAD^1");
+        let changed_theirs = changed_files(repo, &base_sha, "HEAD^2");
+        assert!(changed_ours.contains(file), "got {changed_ours:?}");
+        assert!(changed_theirs.contains(file), "got {changed_theirs:?}");
+
+        let options = EvalOptions {
+            repo,
+            rev_range: None,
+            max_commits: 10,
+            provider: "manual",
+            threshold: 0.95,
+            timeout: Duration::from_secs(5),
+            no_cache: true,
+        };
+        let report = evaluate_repo(&options, &|_| None).unwrap();
+        assert_eq!(report.files_evaluated, 1);
+        assert_eq!(report.chunks_evaluated, 1);
+        assert_eq!(report.ground_truth.take_ours, 1);
+        assert_eq!(report.samples[0].file, file);
+    }
+
+    #[test]
+    fn rolled_back_chunks_are_not_counted_as_auto_resolved() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        init_repo(repo);
+
+        let base = "\
+class A:
+    def f(self):
+        return 1
+
+    def g(self):
+        return 2
+
+
+x = 0
+
+
+def other():
+    return 10
+";
+        let ours = "\
+class A:
+    def f(self):
+        return 10
+
+
+
+x = 0
+
+
+def other():
+    return 20
+";
+        let theirs = "\
+class A:
+
+    def g(self):
+        return 20
+
+
+x = 0
+
+
+def other():
+    return 30
+";
+        let merged = "\
+class A:
+    def f(self):
+        return 10
+
+    def g(self):
+        return 20
+
+
+x = 0
+
+
+def other():
+    return 20
+";
+        commit_merge(repo, "app.py", base, ours, theirs, merged, "clash");
+
+        let mock_decisions = concat!(
+            "[",
+            r#"{"decision":"TakeTheirs","confidence":0.99,"reason":"delete f"},"#,
+            r#"{"decision":"TakeOurs","confidence":0.99,"reason":"delete g"},"#,
+            r#"{"decision":"TakeOurs","confidence":0.99,"reason":"keep ours other"}"#,
+            "]"
+        );
+        let options = EvalOptions {
+            repo,
+            rev_range: None,
+            max_commits: 10,
+            provider: "mock",
+            threshold: 0.95,
+            timeout: Duration::from_secs(5),
+            no_cache: true,
+        };
+        let report = evaluate_repo(&options, &|key| {
+            (key == "WELD_MOCK_DECISION").then(|| mock_decisions.to_owned())
+        })
+        .unwrap();
+
+        assert_eq!(report.files_evaluated, 1);
+        assert_eq!(report.chunks_evaluated, 3);
+        assert_eq!(report.ground_truth.take_ours, 2);
+        assert_eq!(report.ground_truth.take_theirs, 1);
+        assert_eq!(report.auto_resolved, 1);
+        assert_eq!(report.true_positives, 1);
+        assert_eq!(report.false_positives, 0);
+        assert_eq!(report.precision, Some(1.0));
+        assert_eq!(report.false_positive_rate, 0.0);
+        assert!(!report.samples[0].auto_resolved);
+        assert!(!report.samples[1].auto_resolved);
+        assert!(report.samples[2].auto_resolved);
+        // Raw predictions remain recorded in calibration buckets.
+        assert_eq!(report.calibration[3].count, 3);
+        assert_eq!(report.calibration[3].correct, 1);
+    }
 }
