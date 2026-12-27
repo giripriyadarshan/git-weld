@@ -1,0 +1,37 @@
+{
+  "version": "{{VERSION}}",
+  "description": "A semantic Git merge driver with a safe manual-conflict fallback",
+  "homepage": "https://giripriyadarshan.github.io/git-weld/",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/giripriyadarshan/git-weld/releases/download/{{TAG}}/git-weld-x86_64-pc-windows-msvc-{{TAG}}.zip",
+      "hash": "{{SHA256_X86_64_PC_WINDOWS_MSVC}}",
+      "extract_dir": "git-weld-x86_64-pc-windows-msvc-{{TAG}}"
+    },
+    "arm64": {
+      "url": "https://github.com/giripriyadarshan/git-weld/releases/download/{{TAG}}/git-weld-aarch64-pc-windows-msvc-{{TAG}}.zip",
+      "hash": "{{SHA256_AARCH64_PC_WINDOWS_MSVC}}",
+      "extract_dir": "git-weld-aarch64-pc-windows-msvc-{{TAG}}"
+    }
+  },
+  "bin": "git-weld.exe",
+  "checkver": {
+    "github": "https://github.com/giripriyadarshan/git-weld"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/giripriyadarshan/git-weld/releases/download/v$version/git-weld-x86_64-pc-windows-msvc-v$version.zip",
+        "extract_dir": "git-weld-x86_64-pc-windows-msvc-v$version"
+      },
+      "arm64": {
+        "url": "https://github.com/giripriyadarshan/git-weld/releases/download/v$version/git-weld-aarch64-pc-windows-msvc-v$version.zip",
+        "extract_dir": "git-weld-aarch64-pc-windows-msvc-v$version"
+      }
+    },
+    "hash": {
+      "url": "$url.sha256"
+    }
+  }
+}
