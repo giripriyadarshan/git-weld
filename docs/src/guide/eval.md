@@ -7,10 +7,10 @@
 For each two-parent merge commit matched by `--rev-range` (default `HEAD`, up to `--max-commits` commits):
 
 1. Computes the merge base with `git merge-base <parent1> <parent2>`.
-2. Finds supported files changed by both parents relative to the merge base.
+2. Finds supported files changed by both parents relative to the merge base (using `git -c core.quotepath=false diff --name-only -z` so non-ASCII, spaced, and special filenames are preserved accurately).
 3. Loads `base`, `ours` (`parent1`), `theirs` (`parent2`), and `merged` blobs from Git history.
 4. Runs `LineMerge` and skips files that merge cleanly without conflicts.
-5. Runs `SemanticMerge::analyze`, derives per-chunk ground truth (`TakeOurs`, `TakeTheirs`, or `Manual`) against the committed `merged` blob, and evaluates the decidable chunks through `provider::evaluate_with_cache`.
+5. Runs `SemanticMerge::analyze`, derives per-chunk ground truth (`TakeOurs`, `TakeTheirs`, or `Manual`) against the committed `merged` blob, evaluates the decidable chunks through `provider::evaluate_with_cache`, and runs `SemanticMerge::resolve_with_labels` on candidate auto-resolutions so syntax-invalid or mutually incompatible chunks that roll back to conflict markers are not counted as auto-resolved.
 
 No working-tree files are modified.
 
@@ -76,7 +76,7 @@ calibration:
 | `false_positive_rate` (`FPR`) | `FP / chunks_evaluated`. |
 | `provider_errors` | Number of file evaluations where the provider returned an error (cached chunks are still counted). |
 | `total_eval_ms` | Cumulative wall-clock time spent in provider evaluations (milliseconds). |
-| `calibration` | Exact prediction accuracy grouped into `[0.0, 0.5)`, `[0.5, 0.8)`, `[0.8, 0.95]`, and `(0.95, 1.0]`. |
+| `calibration` | Exact prediction accuracy of raw provider predictions grouped into `[0.0, 0.5)`, `[0.5, 0.8)`, `[0.8, 0.95]`, and `(0.95, 1.0]` (recorded before syntax rollback). |
 
 See [Schemas](../reference/schemas.md#eval-report-json) for the full `EvalReport` JSON shape.
 
