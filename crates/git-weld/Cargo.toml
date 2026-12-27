@@ -2,11 +2,38 @@
 name = "git-weld"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation.workspace = true
 description = "A semantic Git merge driver with a safe manual-conflict fallback"
 readme = "../../README.md"
+keywords = ["git", "merge-driver", "semantic", "tree-sitter", "conflict"]
+categories = ["command-line-utilities", "development-tools"]
+
+[package.metadata.deb]
+maintainer = "giripriyadarshan <github@services.giripriyadarshan.com>"
+copyright = "2026, giripriyadarshan"
+license-file = ["../../LICENSE", "0"]
+extended-description = """\
+A semantic Git merge driver with a safe manual-conflict fallback. \
+Resolves overlapping AST-level conflicts using configurable models \
+while falling back to standard diff3 conflict markers whenever uncertain."""
+depends = "$auto"
+section = "devel"
+priority = "optional"
+assets = [
+  ["target/release/git-weld", "usr/bin/", "755"],
+  ["../../README.md", "usr/share/doc/git-weld/README.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+assets = [
+  { source = "target/release/git-weld", dest = "/usr/bin/git-weld", mode = "0755" },
+  { source = "../../README.md", dest = "/usr/share/doc/git-weld/README.md", mode = "0644", doc = true },
+  { source = "../../LICENSE", dest = "/usr/share/licenses/git-weld/LICENSE", mode = "0644" },
+]
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-v{ version }{ archive-suffix }"
@@ -25,6 +52,7 @@ async-trait.workspace = true
 clap.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

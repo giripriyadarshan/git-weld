@@ -491,7 +491,15 @@ pub(super) fn api_key_header(
     })
 }
 
+fn install_crypto_provider() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 pub(super) fn http_client(endpoint: &Url) -> Result<Client, ProviderError> {
+    install_crypto_provider();
     let mut client = Client::builder().user_agent(USER_AGENT);
     if is_loopback(endpoint) {
         client = client.no_proxy();
