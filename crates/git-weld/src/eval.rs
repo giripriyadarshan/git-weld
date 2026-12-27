@@ -169,6 +169,16 @@ pub fn evaluate_repo(options: &EvalOptions<'_>, env: provider::Env<'_>) -> Resul
     );
     let loaded =
         provider::load(options.provider, env).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let runtime = if loaded.is_some() {
+        Some(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("cannot start a Tokio runtime for evaluation")?,
+        )
+    } else {
+        None
+    };
     let provider_name = loaded
         .as_ref()
         .map_or(provider::MANUAL, |provider| provider.name())
@@ -247,20 +257,25 @@ pub fn evaluate_repo(options: &EvalOptions<'_>, env: provider::Env<'_>) -> Resul
             }
             files_evaluated += 1;
 
-            let evaluated = loaded.as_ref().map(|provider| {
-                let started = Instant::now();
-                let batch = provider::evaluate_with_cache(
-                    provider.as_ref(),
-                    &state,
-                    cache.as_ref(),
-                    options.timeout,
-                );
-                total_eval_ms = total_eval_ms.saturating_add(started.elapsed().as_millis() as u64);
-                if batch.error.is_some() {
-                    provider_errors += 1;
-                }
-                batch
-            });
+            let evaluated = loaded
+                .as_ref()
+                .zip(runtime.as_ref())
+                .map(|(provider, runtime)| {
+                    let started = Instant::now();
+                    let batch = provider::evaluate_with_cache_on_runtime(
+                        provider.as_ref(),
+                        &state,
+                        cache.as_ref(),
+                        options.timeout,
+                        runtime,
+                    );
+                    total_eval_ms =
+                        total_eval_ms.saturating_add(started.elapsed().as_millis() as u64);
+                    if batch.error.is_some() {
+                        provider_errors += 1;
+                    }
+                    batch
+                });
 
             let mut takes: Vec<Option<Version>> = vec![None; semantic.chunks().len()];
             if let Some(batch) = evaluated.as_ref() {
@@ -336,6 +351,10 @@ pub fn evaluate_repo(options: &EvalOptions<'_>, env: provider::Env<'_>) -> Resul
                 }
             }
         }
+    }
+
+    if let Some(runtime) = runtime {
+        runtime.shutdown_background();
     }
 
     let auto_resolve_rate = ratio(auto_resolved, chunks_evaluated);
