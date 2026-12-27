@@ -2,6 +2,46 @@
 
 All notable changes to `git-weld` are documented in this file.
 
+## [0.1.0-rc.5] - 2026-12-27
+
+### Bug Fixes
+
+- Fix provider error variants, schemas, wire formats, and runtime reuse (f905917)
+- Fix JS/TS/TSX default exports, decorator trivia, and extends references (2acc6e6)
+
+### CI and Packaging
+
+- Deploy mdBook documentation to GitHub Pages (e381389)
+
+### Documentation
+
+- Add mdBook user guide, provider guides, and reference (02af494)
+- Revamp README, update CONTRIBUTING, and extend docs tests (6221888)
+
+### Features
+
+- Add Kani formal verification suite, CI job, and ADR-0004 (2aa469d)
+- Add multi-channel packaging, installers, flake, and ADR-0005 (b493851)
+- Add git-weld report subcommand and GitHub Actions integration (e5a8f07)
+
+### Miscellaneous
+
+- Merge pull request #13 from giripriyadarshan/t3/d288a06f (5f1cfbe)
+- Merge commit '2acc6e6' into t3/22ca1fbd (4dd3cf2)
+- Improve eval accuracy and init/doctor UX (57c09af)
+- Merge commit '57c09af' into t3/22ca1fbd (7dfd90c)
+- Update provider overview for gemini-choice-v2 and Clef chunk limit (d72e6e3)
+- Merge commit 'd72e6e3' into t3/22ca1fbd (88d05a9)
+- Harden crate metadata, switch rustls to ring, expand CI matrix, and fix doc drift (c4d62a0)
+- Merge commit 'c4d62a0' into t3/22ca1fbd (393ca12)
+- Reuse one Tokio runtime across eval_repo file evaluations (2e833ba)
+- Merge commit '2e833ba' into t3/22ca1fbd (443c90c)
+- Merge commit 'b493851' into t3/22ca1fbd (427991f)
+- Align release packaging with shared multi-platform repos (f3eb65d)
+- Use HOMEBREW_TAP_DEPLOY_KEY with token fallback in release workflow (e70328e)
+- Update rotated GPG signing key fingerprint in installation docs (b426713)
+- Merge pull request #14 from giripriyadarshan/t3/22ca1fbd (8b65cca)
+
 ## [0.1.0-rc.4] - 2026-12-22
 
 ### Bug Fixes
