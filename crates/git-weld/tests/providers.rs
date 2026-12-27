@@ -4,12 +4,12 @@ use git_weld::{
     merge::{LineMerge, Versions},
     provider::{
         self, ClefProvider, Confidence, Decision, GeminiProvider, MergeAction, OpenAiProvider,
-        ProviderError,
+        ProviderError, SystemOneProvider,
     },
     semantic::SemanticMerge,
     state::{SemanticState, SignatureState},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 use support::{Response, Server};
 
@@ -69,8 +69,16 @@ async fn gemini_posts_input_with_x_goog_api_key_and_decodes_choice() {
     assert_eq!(requests[0].header("authorization"), None);
     let body = requests[0].json();
     assert_eq!(body["model"], "gemini-decision-2");
-    assert_eq!(body["input"], serde_json::to_value(state()).unwrap());
+    let input = body["input"].as_str().expect("input must be a string");
+    assert_eq!(
+        serde_json::from_str::<Value>(input).unwrap(),
+        serde_json::to_value(state()).unwrap()
+    );
     assert_eq!(body["questions"]["chunk_0"]["type"], "choice");
+    assert_eq!(
+        gemini.cache_key().as_deref(),
+        Some("gemini:gemini-decision-2:gemini-choice-v2")
+    );
 }
 
 #[tokio::test]
@@ -148,8 +156,12 @@ async fn clef_posts_workers_ai_request_and_decodes_wrapped_response() {
         Some("Bearer cf-test-token")
     );
     let body = requests[0].json();
-    assert_eq!(body["model"], "@cf/cloudflare/clef-2");
+    assert_eq!(body["model"], "clef-2");
     assert_eq!(body["state"], serde_json::to_value(state()).unwrap());
+    assert_eq!(
+        clef.cache_key().as_deref(),
+        Some("clef:@cf/cloudflare/clef-2:clef-choice-v1")
+    );
 }
 
 #[tokio::test]
@@ -188,8 +200,53 @@ async fn openai_posts_structured_schema_and_decodes_local_without_key() {
     assert_eq!(requests[0].path, "/v1/chat/completions");
     assert_eq!(requests[0].header("authorization"), None);
     let body = requests[0].json();
+    assert_eq!(body["temperature"], 0.0);
     assert_eq!(body["response_format"]["type"], "json_schema");
     assert_eq!(body["response_format"]["json_schema"]["strict"], true);
+    let confidence_schema = body["response_format"]["json_schema"]["schema"]["properties"]
+        ["decisions"]["items"]["properties"]["confidence"]
+        .as_object()
+        .unwrap();
+    assert!(!confidence_schema.contains_key("minimum"));
+    assert!(!confidence_schema.contains_key("maximum"));
+}
+
+#[tokio::test]
+async fn openai_omits_temperature_for_reasoning_and_gpt5_models() {
+    for model in ["o3-mini", "gpt-5"] {
+        let server = Server::start(vec![Response::new(
+            200,
+            json!({
+                "model": model,
+                "choices": [{
+                    "message": {
+                        "content": r#"{"decisions":[{"decision":"TakeOurs","confidence":0.99,"reason":"ok"}]}"#
+                    }
+                }]
+            })
+            .to_string(),
+        )]);
+        let openai = OpenAiProvider::new(&server.url(), None, model)
+            .unwrap()
+            .with_retries(0, Duration::from_millis(5));
+
+        let evaluation = provider::evaluate(&openai, &state(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(evaluation.decisions[0].decision, MergeAction::TakeOurs);
+
+        let body = server.requests()[0].json();
+        assert!(
+            !body.as_object().unwrap().contains_key("temperature"),
+            "expected temperature omitted for {model}: {body}"
+        );
+        let confidence_schema = body["response_format"]["json_schema"]["schema"]["properties"]
+            ["decisions"]["items"]["properties"]["confidence"]
+            .as_object()
+            .unwrap();
+        assert!(!confidence_schema.contains_key("minimum"));
+        assert!(!confidence_schema.contains_key("maximum"));
+    }
 }
 
 #[tokio::test]
@@ -233,8 +290,36 @@ async fn gemini_trims_oversized_signatures_and_marks_trimmed() {
         .await
         .unwrap();
     assert!(evaluation.trimmed);
+    let input_str = server.requests()[0].json()["input"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert_eq!(
-        server.requests()[0].json()["input"]["signatures"],
+        serde_json::from_str::<Value>(&input_str).unwrap()["signatures"],
         json!([{"item": "struct Small", "signature": "struct Small;"}])
+    );
+}
+
+#[tokio::test]
+async fn clef_rejects_more_than_64_chunks_with_too_many_chunks() {
+    let clef = ClefProvider::new(
+        "http://127.0.0.1:9",
+        "acct-123",
+        "cf-test-token",
+        "@cf/cloudflare/clef-2",
+    )
+    .unwrap();
+    let mut oversized = state();
+    let chunk = oversized.chunks[0].clone();
+    oversized.chunks = vec![chunk; 65];
+    let error = provider::evaluate(&clef, &oversized, Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        ProviderError::TooManyChunks {
+            chunks: 65,
+            limit: 64,
+        }
     );
 }

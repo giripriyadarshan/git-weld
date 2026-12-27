@@ -13,10 +13,11 @@ The `gemini` provider evaluates all uncached decidable chunks of a file in a sin
 ## Limits and Wire Details
 
 - **Request limit:** `512 KiB` serialized JSON payload (with priority-based hoisted signature trimming if exceeded).
-- **Chunk limit:** Up to `1,000` chunks per request. Exceeding 1,000 chunks fails cleanly with `ProviderError::TooLarge` and falls back to manual resolution.
+- **Input format:** Serializes `SemanticState` as a JSON string in `input` to match the `/v1beta/decisions` string/array input format.
+- **Chunk limit:** Up to `1,000` chunks per request. Exceeding 1,000 chunks fails cleanly with `ProviderError::TooManyChunks` and falls back to manual resolution.
 - **Choice ordering:** Gemini sorts choice keys in UTF-8 byte order, so `Manual` naturally precedes `TakeOurs` and `TakeTheirs` on tie-breaks.
 - **Answering model:** Taken from `model` or `modelVersion` in the response, falling back to the configured model if omitted.
-- **Cache key:** `gemini:<configured_model>:gemini-choice-v1`.
+- **Cache key:** `gemini:<configured_model>:gemini-choice-v2`.
 - **Error messages:** Extracts Google's `error.status` and `error.message` envelope and appends `(check GEMINI_API_KEY)` on HTTP `401` or `403`.
 
 ## Setup and Verification

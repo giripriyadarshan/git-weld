@@ -22,7 +22,7 @@ use std::{collections::BTreeMap, fmt, time::Duration};
 
 const MAX_REQUEST_BYTES: usize = 512 * 1024;
 const MAX_QUESTIONS: usize = 1000;
-const PROMPT_REVISION: &str = "gemini-choice-v1";
+const PROMPT_REVISION: &str = "gemini-choice-v2";
 
 pub struct GeminiProvider {
     client: Client,
@@ -108,8 +108,8 @@ impl SystemOneProvider for GeminiProvider {
 
     async fn evaluate(&self, state: &SemanticState) -> Result<Evaluation, ProviderError> {
         if state.chunks.len() > MAX_QUESTIONS {
-            return Err(ProviderError::TooLarge {
-                bytes: state.chunks.len(),
+            return Err(ProviderError::TooManyChunks {
+                chunks: state.chunks.len(),
                 limit: MAX_QUESTIONS,
             });
         }
@@ -144,15 +144,18 @@ fn gemini_endpoint(name: &str, display_url: &str, candidate: &str) -> Result<Url
 #[derive(Serialize)]
 struct GeminiRequest<'a> {
     model: &'a str,
-    input: &'a SemanticState,
+    input: String,
     questions: Questions,
 }
 
 fn encode_request(model: &str, state: &SemanticState) -> Result<(Vec<u8>, bool), ProviderError> {
     trim_and_encode(state, MAX_REQUEST_BYTES, |candidate| {
+        let input = serde_json::to_string(candidate).map_err(|error| {
+            ProviderError::Transport(format!("cannot encode the request: {error}"))
+        })?;
         let request = GeminiRequest {
             model,
-            input: candidate,
+            input,
             questions: Questions(candidate.chunks.len()),
         };
         serde_json::to_vec(&request).map_err(|error| {
@@ -260,7 +263,7 @@ mod tests {
         assert!(defaults.authorization.value.is_sensitive());
         assert_eq!(
             defaults.cache_key().as_deref(),
-            Some("gemini:gemini-decision-2:gemini-choice-v1")
+            Some("gemini:gemini-decision-2:gemini-choice-v2")
         );
 
         for candidate in [
@@ -347,7 +350,11 @@ mod tests {
         assert!(!trimmed);
         let parsed: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed["model"], "gemini-decision-2");
-        assert_eq!(parsed["input"], serde_json::to_value(&s).unwrap());
+        let input_str = parsed["input"].as_str().expect("input must be a string");
+        assert_eq!(
+            serde_json::from_str::<Value>(input_str).unwrap(),
+            serde_json::to_value(&s).unwrap()
+        );
         assert_eq!(parsed["questions"]["chunk_0"]["type"], "choice");
         let text = String::from_utf8(body).unwrap();
         let pos = |needle: &str| text.find(needle).unwrap();
@@ -375,8 +382,10 @@ mod tests {
         let (body, trimmed) = encode_request("gemini-decision-2", &s).unwrap();
         assert!(trimmed);
         assert!(body.len() <= MAX_REQUEST_BYTES);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        let input: Value = serde_json::from_str(parsed["input"].as_str().unwrap()).unwrap();
         assert_eq!(
-            serde_json::from_slice::<Value>(&body).unwrap()["input"]["signatures"],
+            input["signatures"],
             json!([{"item": "fn small", "signature": "fn small() -> u32"}])
         );
     }
@@ -452,8 +461,8 @@ mod tests {
         let error = provider.evaluate(&s).await.unwrap_err();
         assert_eq!(
             error,
-            ProviderError::TooLarge {
-                bytes: MAX_QUESTIONS + 1,
+            ProviderError::TooManyChunks {
+                chunks: MAX_QUESTIONS + 1,
                 limit: MAX_QUESTIONS,
             }
         );

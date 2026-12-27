@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt, time::Duration};
 
 const MAX_REQUEST_BYTES: usize = 128 * 1024;
+const MAX_QUESTIONS: usize = 64;
 const PROMPT_REVISION: &str = "clef-choice-v1";
 
 pub struct ClefProvider {
@@ -107,6 +108,12 @@ impl SystemOneProvider for ClefProvider {
     }
 
     async fn evaluate(&self, state: &SemanticState) -> Result<Evaluation, ProviderError> {
+        if state.chunks.len() > MAX_QUESTIONS {
+            return Err(ProviderError::TooManyChunks {
+                chunks: state.chunks.len(),
+                limit: MAX_QUESTIONS,
+            });
+        }
         let (body, trimmed) = encode_request(&self.model, state)?;
         let response = send_json_request(
             &self.client,
@@ -175,6 +182,7 @@ struct ClefRequest<'a> {
 }
 
 fn encode_request(model: &str, state: &SemanticState) -> Result<(Vec<u8>, bool), ProviderError> {
+    let model = model.rsplit('/').next().unwrap_or(model);
     trim_and_encode(state, MAX_REQUEST_BYTES, |candidate| {
         let request = ClefRequest {
             model,
@@ -435,6 +443,64 @@ mod tests {
         assert_eq!(
             format_cloudflare_error(StatusCode::UNAUTHORIZED, http_err, "CLOUDFLARE_API_TOKEN"),
             "Authentication error (check CLOUDFLARE_API_TOKEN)"
+        );
+    }
+
+    fn state() -> SemanticState {
+        use crate::{
+            merge::{LineMerge, Versions},
+            semantic::SemanticMerge,
+        };
+        use std::path::Path;
+
+        let base = "fn alpha() -> u32 {\n    1\n}\n";
+        let versions = Versions {
+            base: base.as_bytes().to_vec(),
+            ours: base.replace("1\n", "10\n").into_bytes(),
+            theirs: base.replace("1\n", "100\n").into_bytes(),
+        };
+        let merge = LineMerge::new(&versions).unwrap();
+        SemanticMerge::analyze(Path::new("src/lib.rs"), &merge)
+            .semantic_state()
+            .unwrap()
+            .unwrap()
+            .1
+    }
+
+    #[test]
+    fn encodes_only_trailing_model_slug_in_request_body() {
+        let s = state();
+        for (configured, slug) in [
+            ("@cf/cloudflare/clef-2", "clef-2"),
+            ("@cf/cloudflare/clef-flash", "clef-flash"),
+            ("clef-2", "clef-2"),
+        ] {
+            let (body, trimmed) = encode_request(configured, &s).unwrap();
+            assert!(!trimmed);
+            let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(parsed["model"], slug);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_more_than_64_chunks_before_sending() {
+        let provider = ClefProvider::new(
+            "http://127.0.0.1:9",
+            "acct-1",
+            "cf-key",
+            "@cf/cloudflare/clef-2",
+        )
+        .unwrap();
+        let mut s = state();
+        let chunk = s.chunks[0].clone();
+        s.chunks = vec![chunk; MAX_QUESTIONS + 1];
+        let error = provider.evaluate(&s).await.unwrap_err();
+        assert_eq!(
+            error,
+            ProviderError::TooManyChunks {
+                chunks: MAX_QUESTIONS + 1,
+                limit: MAX_QUESTIONS,
+            }
         );
     }
 }

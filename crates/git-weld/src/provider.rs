@@ -1,7 +1,7 @@
 //! The model-agnostic System One layer: the uniform [`Decision`] every
 //! provider returns, the [`SystemOneProvider`] trait, cache-aware evaluation
-//! ([`evaluate_with_cache`]), and loading a provider by the name given to
-//! `--provider`.
+//! ([`evaluate_with_cache`] and [`evaluate_with_cache_on_runtime`]), and
+//! loading a provider by the name given to `--provider`.
 
 mod clef;
 mod gemini;
@@ -269,6 +269,8 @@ pub enum ProviderError {
     Config(String),
     /// The request would be larger than the provider accepts.
     TooLarge { bytes: usize, limit: usize },
+    /// The request has more chunks than the provider accepts in one call.
+    TooManyChunks { chunks: usize, limit: usize },
     /// The request could not be sent or the answer could not be read.
     Transport(String),
     /// The service answered with an HTTP error status.
@@ -286,6 +288,10 @@ impl fmt::Display for ProviderError {
             Self::TooLarge { bytes, limit } => write!(
                 formatter,
                 "the request would be {bytes} bytes, over the {limit}-byte limit"
+            ),
+            Self::TooManyChunks { chunks, limit } => write!(
+                formatter,
+                "the request has {chunks} chunks, over the {limit}-chunk limit"
             ),
             Self::Transport(message) => write!(formatter, "request failed: {message}"),
             Self::Http { status, message } if message.is_empty() => {
@@ -409,6 +415,29 @@ pub fn evaluate_with_cache(
     cache: Option<&Cache>,
     timeout: Duration,
 ) -> BatchEvaluation {
+    evaluate_with_cache_inner(provider, state, cache, timeout, None)
+}
+
+/// Like [`evaluate_with_cache`], but runs uncached provider evaluations on a
+/// caller-owned Tokio `runtime` so repeated evaluations can reuse one runtime
+/// and keep-alive HTTP connection pool.
+pub fn evaluate_with_cache_on_runtime(
+    provider: &dyn SystemOneProvider,
+    state: &SemanticState,
+    cache: Option<&Cache>,
+    timeout: Duration,
+    runtime: &tokio::runtime::Runtime,
+) -> BatchEvaluation {
+    evaluate_with_cache_inner(provider, state, cache, timeout, Some(runtime))
+}
+
+fn evaluate_with_cache_inner(
+    provider: &dyn SystemOneProvider,
+    state: &SemanticState,
+    cache: Option<&Cache>,
+    timeout: Duration,
+    runtime: Option<&tokio::runtime::Runtime>,
+) -> BatchEvaluation {
     let mut decisions = vec![None; state.chunks.len()];
     let cache_store = cache.and_then(|cache| provider.cache_key().map(|key| (cache, key)));
     let keys: Vec<Option<[u8; 32]>> = (0..state.chunks.len())
@@ -446,24 +475,32 @@ pub fn evaluate_with_cache(
         };
     };
 
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            return BatchEvaluation {
-                decisions,
-                error: Some(format!(
-                    "{name} evaluation skipped: cannot start a runtime: {error}"
-                )),
+    let evaluation = match runtime {
+        Some(runtime) => panic::catch_unwind(AssertUnwindSafe(|| {
+            runtime.block_on(evaluate(provider, &missed_state, timeout))
+        })),
+        None => {
+            let owned = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    return BatchEvaluation {
+                        decisions,
+                        error: Some(format!(
+                            "{name} evaluation skipped: cannot start a runtime: {error}"
+                        )),
+                    };
+                }
             };
+            let evaluation = panic::catch_unwind(AssertUnwindSafe(|| {
+                owned.block_on(evaluate(provider, &missed_state, timeout))
+            }));
+            owned.shutdown_background();
+            evaluation
         }
     };
-    let evaluation = panic::catch_unwind(AssertUnwindSafe(|| {
-        runtime.block_on(evaluate(provider, &missed_state, timeout))
-    }));
-    runtime.shutdown_background();
     match evaluation {
         Ok(Ok(evaluation)) => {
             for (&position, decision) in misses.iter().zip(evaluation.decisions) {
@@ -1329,6 +1366,84 @@ mod tests {
             degraded,
             BatchEvaluation {
                 decisions: vec![Some(ResolvedDecision::new(d0, false))],
+                error: None,
+            }
+        );
+    }
+
+    #[test]
+    fn too_many_chunks_formats_chunk_count_and_limit() {
+        let error = ProviderError::TooManyChunks {
+            chunks: 65,
+            limit: 64,
+        };
+        assert_eq!(
+            error.to_string(),
+            "the request has 65 chunks, over the 64-chunk limit"
+        );
+    }
+
+    #[test]
+    fn evaluate_with_cache_on_runtime_reuses_caller_runtime_across_calls() {
+        let dir = tempdir().unwrap();
+        let cache = Cache::open(&dir.path().join("git-weld/cache")).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let first_state = three_chunk_state().select_chunks(&[0]);
+        let second_state = three_chunk_state().select_chunks(&[1]);
+        let d0 = Decision::new(MergeAction::TakeOurs, confidence(0.99), "alpha");
+        let d1 = Decision::new(MergeAction::TakeTheirs, confidence(0.98), "beta");
+        let provider = StubProvider::new(
+            Some("stub:model:v1"),
+            [
+                StubReply::Ok(Evaluation::untrimmed(vec![d0.clone()])),
+                StubReply::Ok(Evaluation::untrimmed(vec![d1.clone()])),
+            ],
+        );
+
+        let first = evaluate_with_cache_on_runtime(
+            &provider,
+            &first_state,
+            Some(&cache),
+            Duration::from_secs(5),
+            &runtime,
+        );
+        let second = evaluate_with_cache_on_runtime(
+            &provider,
+            &first_state,
+            Some(&cache),
+            Duration::from_secs(5),
+            &runtime,
+        );
+        let third = evaluate_with_cache_on_runtime(
+            &provider,
+            &second_state,
+            Some(&cache),
+            Duration::from_secs(5),
+            &runtime,
+        );
+
+        assert_eq!(provider.calls(), 2);
+        assert_eq!(
+            first,
+            BatchEvaluation {
+                decisions: vec![Some(ResolvedDecision::new(d0.clone(), false))],
+                error: None,
+            }
+        );
+        assert_eq!(
+            second,
+            BatchEvaluation {
+                decisions: vec![Some(ResolvedDecision::new(d0, true))],
+                error: None,
+            }
+        );
+        assert_eq!(
+            third,
+            BatchEvaluation {
+                decisions: vec![Some(ResolvedDecision::new(d1, false))],
                 error: None,
             }
         );
