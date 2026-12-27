@@ -4,9 +4,12 @@
 #![allow(dead_code)]
 
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -64,6 +67,7 @@ impl Response {
 pub struct Server {
     address: SocketAddr,
     requests: Arc<Mutex<Vec<Request>>>,
+    connections: Arc<AtomicUsize>,
 }
 
 impl Server {
@@ -72,21 +76,74 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let connections = Arc::new(AtomicUsize::new(0));
         let recorded = Arc::clone(&requests);
+        let accepted = Arc::clone(&connections);
         thread::spawn(move || {
             for response in responses {
-                let Ok((stream, _)) = listener.accept() else {
+                let Ok((mut stream, _)) = listener.accept() else {
                     return;
                 };
+                accepted.fetch_add(1, Ordering::Relaxed);
                 if let Some(request) = read_request(&stream) {
                     recorded.lock().unwrap().push(request);
                 }
                 thread::sleep(response.delay);
                 // The client may have given up already.
-                let _ = write_response(stream, &response);
+                let _ = write_response(&mut stream, &response, false);
             }
         });
-        Self { address, requests }
+        Self {
+            address,
+            requests,
+            connections,
+        }
+    }
+
+    /// Serves `responses` in order, reusing persistent HTTP/1.1 connections
+    /// until the final response (which sends `Connection: close`).
+    pub fn start_keep_alive(responses: Vec<Response>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::clone(&requests);
+        let accepted = Arc::clone(&connections);
+        thread::spawn(move || {
+            let mut remaining = responses.into_iter().peekable();
+            while remaining.peek().is_some() {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                accepted.fetch_add(1, Ordering::Relaxed);
+                if stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .is_err()
+                {
+                    return;
+                }
+                let mut reader = BufReader::new(stream);
+                while let Some(request) = read_request_from(&mut reader) {
+                    recorded.lock().unwrap().push(request);
+                    let Some(response) = remaining.next() else {
+                        return;
+                    };
+                    let keep_alive = remaining.peek().is_some();
+                    thread::sleep(response.delay);
+                    if write_response(reader.get_mut(), &response, keep_alive).is_err() {
+                        break;
+                    }
+                    if !keep_alive {
+                        return;
+                    }
+                }
+            }
+        });
+        Self {
+            address,
+            requests,
+            connections,
+        }
     }
 
     pub fn url(&self) -> String {
@@ -95,6 +152,10 @@ impl Server {
 
     pub fn requests(&self) -> Vec<Request> {
         self.requests.lock().unwrap().clone()
+    }
+
+    pub fn accepted_connections(&self) -> usize {
+        self.connections.load(Ordering::Relaxed)
     }
 }
 
@@ -111,6 +172,10 @@ fn read_request(stream: &TcpStream) -> Option<Request> {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .ok()?;
     let mut reader = BufReader::new(stream);
+    read_request_from(&mut reader)
+}
+
+fn read_request_from<R: BufRead>(reader: &mut R) -> Option<Request> {
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
     let mut parts = line.split_whitespace();
@@ -143,10 +208,15 @@ fn read_request(stream: &TcpStream) -> Option<Request> {
     })
 }
 
-fn write_response(mut stream: TcpStream, response: &Response) -> std::io::Result<()> {
+fn write_response(
+    stream: &mut TcpStream,
+    response: &Response,
+    keep_alive: bool,
+) -> std::io::Result<()> {
+    let connection = if keep_alive { "keep-alive" } else { "close" };
     let mut head = format!(
         "HTTP/1.1 {} Scripted\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n",
+         Content-Length: {}\r\nConnection: {connection}\r\n",
         response.status,
         response.body.len()
     );
@@ -157,5 +227,8 @@ fn write_response(mut stream: TcpStream, response: &Response) -> std::io::Result
     stream.write_all(head.as_bytes())?;
     stream.write_all(response.body.as_bytes())?;
     stream.flush()?;
-    stream.shutdown(Shutdown::Both)
+    if !keep_alive {
+        stream.shutdown(Shutdown::Both)?;
+    }
+    Ok(())
 }

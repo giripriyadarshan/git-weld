@@ -1,6 +1,7 @@
 mod support;
 
 use git_weld::{
+    eval::{self, EvalOptions},
     merge::{LineMerge, Versions},
     provider::{
         self, ClefProvider, Confidence, Decision, GeminiProvider, MergeAction, OpenAiProvider,
@@ -10,8 +11,9 @@ use git_weld::{
     state::{SemanticState, SignatureState},
 };
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{fs, path::Path, process::Command, time::Duration};
 use support::{Response, Server};
+use tempfile::tempdir;
 
 fn state() -> SemanticState {
     let base = "fn alpha() -> u32 {\n    1\n}\n";
@@ -322,4 +324,114 @@ async fn clef_rejects_more_than_64_chunks_with_too_many_chunks() {
             limit: 64,
         }
     );
+}
+
+#[test]
+fn eval_repo_reuses_http_keep_alive_connection_across_multiple_files() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    let run_git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", repo.join(".missing-gitconfig"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run_git(&["init", "--quiet", "--initial-branch=main", "--template="]);
+    run_git(&["config", "user.name", "git-weld tests"]);
+    run_git(&["config", "user.email", "git-weld@example.invalid"]);
+    run_git(&["config", "commit.gpgsign", "false"]);
+    run_git(&["config", "core.autocrlf", "false"]);
+
+    for (file, func, branch) in [("a.rs", "first", "b1"), ("b.rs", "second", "b2")] {
+        fs::write(
+            repo.join(file),
+            format!("fn {func}() -> u32 {{\n    0\n}}\n"),
+        )
+        .unwrap();
+        run_git(&["add", "--", file]);
+        run_git(&["commit", "--quiet", "-m", "base"]);
+
+        run_git(&["checkout", "--quiet", "-b", branch]);
+        fs::write(
+            repo.join(file),
+            format!("fn {func}() -> u32 {{\n    2\n}}\n"),
+        )
+        .unwrap();
+        run_git(&["add", "--", file]);
+        run_git(&["commit", "--quiet", "-m", "theirs"]);
+
+        run_git(&["checkout", "--quiet", "main"]);
+        fs::write(
+            repo.join(file),
+            format!("fn {func}() -> u32 {{\n    1\n}}\n"),
+        )
+        .unwrap();
+        run_git(&["add", "--", file]);
+        run_git(&["commit", "--quiet", "-m", "ours"]);
+
+        let _ = Command::new("git")
+            .current_dir(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", repo.join(".missing-gitconfig"))
+            .args(["merge", "--no-commit", "--no-ff", branch])
+            .output()
+            .unwrap();
+        fs::write(
+            repo.join(file),
+            format!("fn {func}() -> u32 {{\n    1\n}}\n"),
+        )
+        .unwrap();
+        run_git(&["add", "--", file]);
+        run_git(&["commit", "--quiet", "-m", "merge"]);
+    }
+
+    let ok_response = || {
+        Response::new(
+            200,
+            json!({
+                "answers": {
+                    "chunk_0": {
+                        "choice": "TakeOurs",
+                        "confidence": 0.99,
+                        "probabilities": {"Manual": 0.0, "TakeOurs": 0.99, "TakeTheirs": 0.01}
+                    }
+                }
+            })
+            .to_string(),
+        )
+    };
+    let server = Server::start_keep_alive(vec![ok_response(), ok_response()]);
+    let url = server.url();
+    let options = EvalOptions {
+        repo,
+        rev_range: None,
+        max_commits: 10,
+        provider: "gemini",
+        threshold: 0.95,
+        timeout: Duration::from_secs(5),
+        no_cache: true,
+    };
+    let report = eval::evaluate_repo(&options, &|key| match key {
+        "GEMINI_API_KEY" => Some("gm-test-key".to_owned()),
+        "GEMINI_BASE_URL" => Some(url.clone()),
+        _ => None,
+    })
+    .unwrap();
+
+    assert_eq!(report.files_evaluated, 2);
+    assert_eq!(report.chunks_evaluated, 2);
+    assert_eq!(report.provider_errors, 0);
+    assert_eq!(report.auto_resolved, 2);
+    assert_eq!(report.true_positives, 2);
+    assert_eq!(server.requests().len(), 2);
+    assert_eq!(server.accepted_connections(), 1);
 }
