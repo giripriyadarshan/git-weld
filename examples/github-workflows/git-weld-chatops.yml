@@ -52,7 +52,7 @@ jobs:
           include-diff: "true"
           verify-attestation: "true"
           # Optional: while only prereleases exist, pin an explicit tag.
-          # version: v0.1.0-rc.5
+          # version: v0.1.0-rc.6
 
       - name: Upload resolved patch files
         if: always() && steps.weld.outputs.resolvable-prs != '0'

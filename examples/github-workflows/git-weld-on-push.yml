@@ -52,7 +52,7 @@ jobs:
           # Optional: limit scans to opt-in PRs carrying a label.
           # label: auto-weld
           # Optional: while only prereleases exist, pin an explicit tag.
-          # version: v0.1.0-rc.5
+          # version: v0.1.0-rc.6
 
       - name: Upload resolved patch files
         if: always() && steps.weld.outputs.resolvable-prs != '0'

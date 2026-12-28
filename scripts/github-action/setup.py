@@ -129,7 +129,7 @@ def run_release_installer(
         if version == "latest":
             print(
                 "git-weld setup: failed to resolve the latest stable release. "
-                "If only prereleases exist (for example v0.1.0-rc.5), pass an explicit "
+                "If only prereleases exist (for example v0.1.0-rc.6), pass an explicit "
                 "`version` input.",
                 file=sys.stderr,
             )

@@ -2,7 +2,7 @@ name: Setup git-weld
 description: Install the git-weld semantic Git merge driver binary with SHA-256 verification and optional SLSA attestation checks.
 inputs:
   version:
-    description: Release version or tag to install (for example 0.1.0 or v0.1.0-rc.5). Defaults to full semver GITHUB_ACTION_REF, or latest.
+    description: Release version or tag to install (for example 0.1.0 or v0.1.0-rc.6). Defaults to full semver GITHUB_ACTION_REF, or latest.
     required: false
     default: ""
   repository:

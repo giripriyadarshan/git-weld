@@ -254,7 +254,7 @@ class SetupUnitTests(unittest.TestCase):
     def test_resolve_version_requires_full_semver_tag(self) -> None:
         self.assertEqual(setup_mod.resolve_version("0.2.0", "main"), "0.2.0")
         self.assertEqual(setup_mod.resolve_version("", "v0.1.0"), "v0.1.0")
-        self.assertEqual(setup_mod.resolve_version("", "v0.1.0-rc.5"), "v0.1.0-rc.5")
+        self.assertEqual(setup_mod.resolve_version("", "v0.1.0-rc.6"), "v0.1.0-rc.6")
         # Floating major tags, branches, and commit SHAs must fall back to latest.
         self.assertEqual(setup_mod.resolve_version("", "v1"), "latest")
         self.assertEqual(setup_mod.resolve_version("", "v0"), "latest")

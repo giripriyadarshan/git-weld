@@ -112,7 +112,7 @@ Because the composite actions live in the main `giripriyadarshan/git-weld` repos
 
 - `setup.py` infers the binary version from `GITHUB_ACTION_REF` **only** when it matches a full semver tag (`vX.Y.Z` or `vX.Y.Z-rc.N`).
 - Floating major tags (`@v0`, `@v1`), branch refs (`@main`), and commit SHAs fall back to `latest` unless you pass an explicit `version` input.
-- While only prerelease tags exist (before the first stable `v0.1.0` tag), pass `version: v0.1.0-rc.5` explicitly because GitHub's `releases/latest` endpoint only resolves stable releases.
+- While only prerelease tags exist (before the first stable `v0.1.0` tag), pass `version: v0.1.0-rc.6` explicitly because GitHub's `releases/latest` endpoint only resolves stable releases.
 - For SHA-pinned security hygiene, pin both the action commit SHA and the `version` input together.
 
 ## Security Boundaries

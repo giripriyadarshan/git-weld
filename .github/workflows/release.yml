@@ -303,8 +303,23 @@ jobs:
             printf '%s\n' "${PACKAGE_SIGNING_GPG_PRIVATE_KEY}" > "$RUNNER_TEMP/gpg-signing.key"
             chmod 600 "$RUNNER_TEMP/gpg-signing.key"
             NFPM_CFG="$RUNNER_TEMP/nfpm-effective.yaml"
-            cp packaging/nfpm.yaml "$NFPM_CFG"
-            printf '\nsignature:\n  key_file: "%s"\n' "$RUNNER_TEMP/gpg-signing.key" >> "$NFPM_CFG"
+            python3 - "$RUNNER_TEMP/gpg-signing.key" "$NFPM_CFG" <<'PY'
+          import pathlib
+          import sys
+
+          key_file, out_path = sys.argv[1], sys.argv[2]
+          lines = pathlib.Path("packaging/nfpm.yaml").read_text(encoding="utf-8").splitlines()
+          if any(line == "deb:" or line.startswith("deb: ") for line in lines):
+              raise SystemExit("Unexpected existing deb: section in packaging/nfpm.yaml")
+          rpm_indices = [i for i, line in enumerate(lines) if line == "rpm:"]
+          if len(rpm_indices) != 1:
+              raise SystemExit(f"Expected exactly one rpm: section in packaging/nfpm.yaml, found {len(rpm_indices)}")
+          sig_block = ["  signature:", f'    key_file: "{key_file}"']
+          insert_at = rpm_indices[0] + 1
+          lines[insert_at:insert_at] = sig_block
+          lines.extend(["", "deb:", "  signature:", f'    key_file: "{key_file}"'])
+          pathlib.Path(out_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
           fi
 
           mkdir -p dist-linux
