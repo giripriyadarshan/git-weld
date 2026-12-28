@@ -2,6 +2,12 @@
 
 All notable changes to `git-weld` are documented in this file.
 
+## [0.1.0-rc.6] - 2026-12-28
+
+### Bug Fixes
+
+- Fix nFPM GPG signature config in release workflow (3702884)
+
 ## [0.1.0-rc.5] - 2026-12-27
 
 ### Bug Fixes
