@@ -21,16 +21,18 @@ jobs:
   weld:
     if: >-
       github.event.issue.pull_request &&
-      contains(github.event.comment.body, '/weld')
+      github.event.comment.user.type != 'Bot' &&
+      contains(github.event.comment.body, '/weld') &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Restore git-weld decision cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .git/git-weld
           key: git-weld-cache-${{ github.run_id }}
@@ -55,8 +57,8 @@ jobs:
           # version: v0.1.0-rc.6
 
       - name: Upload resolved patch files
-        if: always() && steps.weld.outputs.resolvable-prs != '0'
-        uses: actions/upload-artifact@v4
+        if: always() && steps.weld.outputs.resolvable-prs != '' && steps.weld.outputs.resolvable-prs != '0'
+        uses: actions/upload-artifact@v7
         with:
           name: git-weld-patches-pr-${{ github.event.issue.number }}
           path: ${{ steps.weld.outputs.patches-dir }}

@@ -9,10 +9,11 @@
 
 When a pull request has merge conflicts, GitHub cannot construct `refs/pull/<N>/merge`, so `on: pull_request` workflows do not run at all. GitHub also does not re-trigger `pull_request` workflows on open PRs when the base branch advances.
 
-To catch conflicts reliably without exposing repository secrets to untrusted fork code via `pull_request_target`, use either or both of these triggers:
+To catch conflicts reliably without exposing repository secrets to untrusted fork code via `pull_request_target`, use any of these triggers:
 
 1. **Base-branch `push` (`examples/github-workflows/git-weld-on-push.yml`)**: triggers whenever `main` advances, scans open PRs targeting `main` locally with `git merge-tree --write-tree`, and analyzes conflicted PRs that changed since the last run.
-2. **ChatOps `issue_comment` (`examples/github-workflows/git-weld-chatops.yml`)**: triggers on demand when a collaborator posts a standalone `/weld` line on a pull request.
+2. **Manual `workflow_dispatch`**: re-runs the same base-branch scan on demand, or targets a single pull request when `pull-request` is passed.
+3. **ChatOps `issue_comment` (`examples/github-workflows/git-weld-chatops.yml`)**: triggers on demand when a collaborator posts a standalone `/weld` line on a pull request.
 
 ## Delivery Modes
 
@@ -75,12 +76,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Restore git-weld decision cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .git/git-weld
           key: git-weld-cache-${{ github.run_id }}
@@ -112,7 +113,7 @@ Because the composite actions live in the main `giripriyadarshan/git-weld` repos
 
 - `setup.py` infers the binary version from `GITHUB_ACTION_REF` **only** when it matches a full semver tag (`vX.Y.Z` or `vX.Y.Z-rc.N`).
 - Floating major tags (`@v0`, `@v1`), branch refs (`@main`), and commit SHAs fall back to `latest` unless you pass an explicit `version` input.
-- While only prerelease tags exist (before the first stable `v0.1.0` tag), pass `version: v0.1.0-rc.6` explicitly because GitHub's `releases/latest` endpoint only resolves stable releases.
+- To install a prerelease tag when using a floating ref or commit SHA, pass `version` explicitly (for example `version: v0.1.0-rc.6`) because GitHub's `releases/latest` endpoint only resolves stable releases.
 - For SHA-pinned security hygiene, pin both the action commit SHA and the `version` input together.
 
 ## Security Boundaries
@@ -167,4 +168,4 @@ Because the composite actions live in the main `giripriyadarshan/git-weld` repos
 
 ### Setup Action (`giripriyadarshan/git-weld/actions/setup`)
 
-Accepts `version`, `repository`, `install-dir`, `target`, `verify-attestation`, and `binary-path`, and outputs `version` and `binary`.
+Accepts `version`, `repository`, `install-dir`, `target`, `verify-attestation`, `binary-path`, and `token` (defaults to `${{ github.token }}`, forwarded as `GH_TOKEN` when `verify-attestation` is `"true"` and `GH_TOKEN` is not already set), and outputs `version` and `binary`.

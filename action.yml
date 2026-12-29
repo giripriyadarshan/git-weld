@@ -1,5 +1,9 @@
 name: git-weld PR Conflict Analysis
-description: Detect conflicting pull requests, run syntax-verified git-weld merges in an isolated detached worktree, and post sticky reports or optional helper sub-PRs.
+author: giripriyadarshan
+description: Detect conflicting PRs, run syntax-verified git-weld merges, and post sticky reports or optional helper sub-PRs.
+branding:
+  icon: git-merge
+  color: orange
 inputs:
   mode:
     description: "Delivery mode: 'comment' (default, zero branch writes) or 'pr' (open helper sub-PR git-weld/pr-<N> when 100% resolved on same-repo PRs)."
@@ -133,6 +137,7 @@ runs:
         INPUT_TARGET: ${{ inputs.target }}
         INPUT_VERIFY_ATTESTATION: ${{ inputs.verify-attestation }}
         INPUT_BINARY_PATH: ${{ inputs.binary-path }}
+        INPUT_TOKEN: ${{ inputs.token }}
       run: |
         set -euo pipefail
         py_bin="$(command -v python3 || command -v python)"

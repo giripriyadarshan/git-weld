@@ -1,0 +1,62 @@
+name: git-weld ChatOps (/weld)
+
+on:
+  issue_comment:
+    types: [created]
+
+concurrency:
+  group: git-weld-pr-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  # Required for sticky PR comments via the issues comments API.
+  pull-requests: write
+  issues: write
+
+jobs:
+  weld:
+    if: >-
+      github.event.issue.pull_request &&
+      github.event.comment.user.type != 'Bot' &&
+      contains(github.event.comment.body, '/weld') &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Restore git-weld decision cache
+        uses: actions/cache@v6
+        with:
+          path: .git/git-weld
+          key: git-weld-cache-${{ github.run_id }}
+          restore-keys: |
+            git-weld-cache-
+
+      - name: Run git-weld on PR
+        id: weld
+        uses: ./
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        with:
+          mode: comment
+          provider: gemini
+          threshold: "0.95"
+          command: /weld
+          allowed-associations: OWNER,MEMBER,COLLABORATOR
+          include-diff: "true"
+          verify-attestation: "true"
+          # Remove this pin after cutting the first stable release (v0.1.0)
+          # so setup.py resolves releases/latest automatically.
+          version: v0.1.0-rc.6
+
+      - name: Upload resolved patch files
+        if: always() && steps.weld.outputs.resolvable-prs != '' && steps.weld.outputs.resolvable-prs != '0'
+        uses: actions/upload-artifact@v7
+        with:
+          name: git-weld-patches-pr-${{ github.event.issue.number }}
+          path: ${{ steps.weld.outputs.patches-dir }}
+          if-no-files-found: ignore

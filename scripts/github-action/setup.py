@@ -81,10 +81,13 @@ def run_release_installer(
     repository: str,
     target: str,
     verify_attestation: bool,
+    token: str = "",
 ) -> None:
     env = os.environ.copy()
     env["GIT_WELD_REPO"] = repository
     env["GIT_WELD_VERIFY_ATTESTATION"] = "1" if verify_attestation else "0"
+    if verify_attestation and token and not (env.get("GH_TOKEN") or "").strip():
+        env["GH_TOKEN"] = token
 
     if os.name == "nt":
         shell_bin = shutil.which("pwsh") or shutil.which("powershell")
@@ -153,6 +156,7 @@ def main() -> int:
         os.environ.get("INPUT_VERIFY_ATTESTATION"), "verify-attestation"
     )
     binary_path_raw = os.environ.get("INPUT_BINARY_PATH", "").strip()
+    token = os.environ.get("INPUT_TOKEN", "").strip()
     resolved_version = resolve_version(
         os.environ.get("INPUT_VERSION"),
         os.environ.get("GITHUB_ACTION_REF"),
@@ -169,6 +173,7 @@ def main() -> int:
             repository=repository,
             target=target,
             verify_attestation=verify_attestation,
+            token=token,
         )
 
     if not dest_bin.is_file():

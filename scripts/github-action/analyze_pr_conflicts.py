@@ -600,10 +600,10 @@ def resolve_candidates(
             return [], True, True, None
         return [pr], True, True, (pr.get("base") or {}).get("ref")
 
-    if config.event_name == "push":
+    if config.event_name in ("push", "workflow_dispatch"):
         base_branch = config.base_branch or config.ref_name
         if not base_branch:
-            raise ValueError("cannot determine base branch for push event")
+            raise ValueError(f"cannot determine base branch for {config.event_name} event")
         raw_limit = max(config.max_scan_prs * 3, 100)
         pulls = gh.list_open_pulls(base_branch, raw_limit=raw_limit)
         candidates: list[dict[str, Any]] = []
@@ -621,7 +621,7 @@ def resolve_candidates(
 
     raise ValueError(
         f"unsupported trigger event {config.event_name!r}; "
-        "use 'push', 'issue_comment', or pass the 'pull-request' input"
+        "use 'push', 'workflow_dispatch', 'issue_comment', or pass the 'pull-request' input"
     )
 
 

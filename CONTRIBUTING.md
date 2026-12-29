@@ -191,4 +191,7 @@ Releases are prepared locally with [`cargo-release`](https://github.com/crate-ci
    - Once `audit` succeeds, the `package` matrix job verifies that `GITHUB_REF_NAME` matches `Cargo.toml`, builds release archives across all 8 targets, and tests each archive offline with `cargo-binstall`.
    - Once all target archives succeed, the `release` job aggregates `SHA256SUMS`, extracts the current version's section with `git-cliff --tag "${GITHUB_REF_NAME}" --current --strip all`, and creates the GitHub Release (marking pre-release tags containing `-` with `--prerelease`).
    - Finally, the `publish` job authenticates with crates.io using OIDC Trusted Publishing (`rust-lang/crates-io-auth-action@v1`) and runs `cargo publish --locked --package git-weld` only after the GitHub Release assets required by `cargo-binstall` are live.
+4. **Publish the GitHub Action to the GitHub Marketplace (stable releases only):**
+   - Pre-releases (`-rc.N`) are not eligible for GitHub Marketplace, and neither `gh release create` nor the GitHub REST API can toggle the Marketplace publishing checkbox.
+   - After `.github/workflows/release.yml` finishes publishing a stable `vX.Y.Z` release, open **Releases > `vX.Y.Z` > Edit release** in the GitHub Web UI, check **Publish this Action to the GitHub Marketplace**, accept the Marketplace terms and choose categories on initial publication (suggested: Primary **Code review**, Secondary **Continuous integration**), and click **Update release**.
 

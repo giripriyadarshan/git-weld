@@ -2014,12 +2014,18 @@ fn workspace_release_metadata_and_docs_enforce_adr_0003_and_prose_standards() {
         workspace_root.join("CHANGELOG.md"),
         workspace_root.join("cliff.toml"),
         workspace_root.join("docs/book.toml"),
-        workspace_root.join(".github/workflows/ci.yml"),
-        workspace_root.join(".github/workflows/docs.yml"),
-        workspace_root.join(".github/workflows/release.yml"),
         workspace_root.join("action.yml"),
         workspace_root.join("actions/setup/action.yml"),
     ];
+    for entry in fs::read_dir(workspace_root.join(".github/workflows")).unwrap() {
+        let path = entry.unwrap().path();
+        if matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("yml" | "yaml")
+        ) {
+            prose_files.push(path);
+        }
+    }
     for entry in fs::read_dir(workspace_root.join("examples/github-workflows")).unwrap() {
         let path = entry.unwrap().path();
         if matches!(

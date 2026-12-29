@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import threading
 import unittest
 import urllib.parse
 from typing import Any
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_DIR = REPO_ROOT / "scripts" / "github-action"
@@ -292,6 +294,112 @@ class SetupUnitTests(unittest.TestCase):
             outputs = parse_outputs(gh_out)
             self.assertTrue(pathlib.Path(outputs["binary"]).is_file())
             self.assertTrue(outputs["version"])
+
+    def test_run_release_installer_sets_gh_token_only_when_verifying_attestation(self) -> None:
+        captured_envs: list[dict[str, str]] = []
+
+        def fake_run(cmd: list[str], env: dict[str, str], check: bool = False) -> Any:
+            captured_envs.append(dict(env))
+            return mock.Mock(returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            install_dir = pathlib.Path(tmp) / "bin"
+            base_env = {k: v for k, v in os.environ.items() if k != "GH_TOKEN"}
+            with (
+                mock.patch.dict(os.environ, base_env, clear=True),
+                mock.patch.object(setup_mod.subprocess, "run", side_effect=fake_run),
+            ):
+                setup_mod.run_release_installer(
+                    action_root=REPO_ROOT,
+                    version="v0.1.0-rc.6",
+                    install_dir=install_dir,
+                    repository="giripriyadarshan/git-weld",
+                    target="",
+                    verify_attestation=False,
+                    token="ghs_test_token",
+                )
+                setup_mod.run_release_installer(
+                    action_root=REPO_ROOT,
+                    version="v0.1.0-rc.6",
+                    install_dir=install_dir,
+                    repository="giripriyadarshan/git-weld",
+                    target="",
+                    verify_attestation=True,
+                    token="ghs_test_token",
+                )
+
+            preset_env = dict(base_env)
+            preset_env["GH_TOKEN"] = "existing_token"
+            with (
+                mock.patch.dict(os.environ, preset_env, clear=True),
+                mock.patch.object(setup_mod.subprocess, "run", side_effect=fake_run),
+            ):
+                setup_mod.run_release_installer(
+                    action_root=REPO_ROOT,
+                    version="v0.1.0-rc.6",
+                    install_dir=install_dir,
+                    repository="giripriyadarshan/git-weld",
+                    target="",
+                    verify_attestation=True,
+                    token="ghs_test_token",
+                )
+
+        self.assertNotIn("GH_TOKEN", captured_envs[0])
+        self.assertEqual(captured_envs[1].get("GH_TOKEN"), "ghs_test_token")
+        self.assertEqual(captured_envs[2].get("GH_TOKEN"), "existing_token")
+
+    def test_marketplace_action_metadata_invariants(self) -> None:
+        root_action = (REPO_ROOT / "action.yml").read_text(encoding="utf-8")
+        setup_action = (REPO_ROOT / "actions" / "setup" / "action.yml").read_text(
+            encoding="utf-8"
+        )
+
+        def top_level_field(text: str, field: str) -> str:
+            match = re.search(rf"^{re.escape(field)}:\s*(.+)$", text, re.MULTILINE)
+            self.assertIsNotNone(match, f"missing top-level {field}: in action.yml")
+            assert match is not None
+            return match.group(1).strip().strip("'\"")
+
+        name = top_level_field(root_action, "name")
+        author = top_level_field(root_action, "author")
+        description = top_level_field(root_action, "description")
+        self.assertTrue(name)
+        self.assertTrue(author)
+        self.assertGreaterEqual(len(description), 1)
+        self.assertLessEqual(
+            len(description),
+            125,
+            f"Marketplace description exceeds 125 chars ({len(description)}): {description}",
+        )
+
+        branding_match = re.search(
+            r"^branding:\s*\n((?:[ \t]+.+\n?)+)", root_action, re.MULTILINE
+        )
+        self.assertIsNotNone(branding_match, "missing branding: block in root action.yml")
+        assert branding_match is not None
+        branding_block = branding_match.group(1)
+        icon_match = re.search(r"^\s+icon:\s*(\S+)\s*$", branding_block, re.MULTILINE)
+        color_match = re.search(r"^\s+color:\s*(\S+)\s*$", branding_block, re.MULTILINE)
+        self.assertIsNotNone(icon_match, "missing branding.icon in root action.yml")
+        self.assertIsNotNone(color_match, "missing branding.color in root action.yml")
+        assert icon_match is not None and color_match is not None
+        self.assertEqual(icon_match.group(1).strip("'\""), "git-merge")
+        allowed_colors = {
+            "white",
+            "black",
+            "yellow",
+            "blue",
+            "green",
+            "orange",
+            "red",
+            "purple",
+            "gray-dark",
+        }
+        self.assertIn(color_match.group(1).strip("'\""), allowed_colors)
+
+        self.assertIn("INPUT_TOKEN: ${{ inputs.token }}", root_action)
+        self.assertIn("INPUT_TOKEN: ${{ inputs.token }}", setup_action)
+        self.assertRegex(setup_action, re.compile(r"^  token:\s*$", re.MULTILINE))
 
 
 class ActionIntegrationTests(unittest.TestCase):
@@ -615,6 +723,28 @@ class ActionIntegrationTests(unittest.TestCase):
             patches_before,
         )
 
+    def test_workflow_dispatch_scans_base_branch_or_single_pr(self) -> None:
+        proc, outputs, _ = self.run_action({"GITHUB_EVENT_NAME": "workflow_dispatch"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        results = {row["pr"]: row for row in json.loads(outputs["results-json"])}
+        self.assertEqual(results[1]["status"], "clean")
+        self.assertEqual(results[2]["status"], "resolved")
+        self.assertEqual(results[3]["status"], "partial")
+        self.assertEqual(len(self.gh_state.comments[2]), 1)
+
+        patches_before = sum(1 for m, _ in self.gh_state.requests if m == "PATCH")
+        proc2, outputs2, _ = self.run_action(
+            {"GITHUB_EVENT_NAME": "workflow_dispatch", "INPUT_PULL_REQUEST": "2"}
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        results2 = {row["pr"]: row for row in json.loads(outputs2["results-json"])}
+        self.assertEqual(set(results2.keys()), {2})
+        self.assertEqual(results2[2]["status"], "resolved")
+        self.assertGreater(
+            sum(1 for m, _ in self.gh_state.requests if m == "PATCH"),
+            patches_before,
+        )
+
     def test_shallow_clone_fails_fast_with_fetch_depth_hint(self) -> None:
         shallow = self.root / "shallow"
         git_run(self.root, "clone", "--depth=1", f"file://{self.origin}", str(shallow))
@@ -626,6 +756,8 @@ class ActionIntegrationTests(unittest.TestCase):
         yaml_paths = [
             REPO_ROOT / "action.yml",
             REPO_ROOT / "actions" / "setup" / "action.yml",
+            REPO_ROOT / ".github" / "workflows" / "git-weld-on-push.yml",
+            REPO_ROOT / ".github" / "workflows" / "git-weld-chatops.yml",
             REPO_ROOT / "examples" / "github-workflows" / "git-weld-on-push.yml",
             REPO_ROOT / "examples" / "github-workflows" / "git-weld-chatops.yml",
         ]

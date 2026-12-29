@@ -134,6 +134,54 @@ Select a provider with `--provider` or `WELD_PROVIDER` (default: `manual`). Name
 
 With `gemini`, `clef`, `jev`, `openai`, or a remote `ollama` host, the code of every conflicting chunk and its same-file hoisted signatures leaves your machine. Remote URLs must use HTTPS (plain HTTP is allowed only for loopback). Review each provider's data-handling terms before enabling it on private repositories. See [Providers](https://giripriyadarshan.github.io/git-weld/providers/overview.html) and [Security, Privacy, and Network Behavior](https://giripriyadarshan.github.io/git-weld/providers/security-and-privacy.html).
 
+## GitHub Actions
+
+This repository ships two composite GitHub Actions:
+
+- **`giripriyadarshan/git-weld`** (root [`action.yml`](action.yml)): scans open pull requests on `push` to `main`, `workflow_dispatch`, or ChatOps `/weld` comments, runs syntax-verified `git-weld` merges in an isolated detached worktree, posts or updates sticky PR reports with diff previews and `.patch` artifacts, and optionally opens helper sub-PRs (`mode: pr`).
+- **`giripriyadarshan/git-weld/actions/setup`** ([`actions/setup/action.yml`](actions/setup/action.yml)): installs the checksum-verified `git-weld` binary (with optional SLSA build provenance verification via `gh attestation verify`) onto `PATH`.
+
+Add `.github/workflows/git-weld-on-push.yml` (always set `fetch-depth: 0` and grant both `pull-requests: write` and `issues: write` for sticky PR comments):
+
+```yaml
+name: git-weld PR Conflict Check (on push)
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  analyze-conflicts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/cache@v6
+        with:
+          path: .git/git-weld
+          key: git-weld-cache-${{ github.run_id }}
+          restore-keys: git-weld-cache-
+
+      - uses: giripriyadarshan/git-weld@v0.1.0
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        with:
+          mode: comment
+          provider: gemini
+          threshold: "0.95"
+          verify-attestation: "true"
+```
+
+For on-demand `/weld` runs on pull requests, add the ChatOps workflow from [`examples/github-workflows/`](examples/github-workflows/). To pin a prerelease tag, pass an explicit `version` input (for example `version: v0.1.0-rc.6`). See the [GitHub Actions guide](https://giripriyadarshan.github.io/git-weld/guide/github-actions.html) for full inputs, outputs, caching notes, and security boundaries.
+
 ## Documentation
 
 Full guides, configuration references, and architecture notes are published with mdBook on GitHub Pages:
