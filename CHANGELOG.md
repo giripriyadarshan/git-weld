@@ -2,6 +2,12 @@
 
 All notable changes to `git-weld` are documented in this file.
 
+## [0.1.0] - 2026-12-29
+
+### Features
+
+- Add GitHub Marketplace metadata, attestation auth fix, and dogfooding workflows (e7d848d)
+
 ## [0.1.0-rc.6] - 2026-12-28
 
 ### Bug Fixes
