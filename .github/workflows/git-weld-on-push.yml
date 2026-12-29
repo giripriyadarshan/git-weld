@@ -52,9 +52,6 @@ jobs:
           max-prs: "10"
           include-diff: "true"
           verify-attestation: "true"
-          # Remove this pin after cutting the first stable release (v0.1.0)
-          # so setup.py resolves releases/latest automatically.
-          version: v0.1.0-rc.6
 
       - name: Upload resolved patch files
         if: always() && steps.weld.outputs.resolvable-prs != '' && steps.weld.outputs.resolvable-prs != '0'
